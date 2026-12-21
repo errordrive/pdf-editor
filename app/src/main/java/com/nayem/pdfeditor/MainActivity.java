@@ -1740,7 +1740,7 @@ public final class MainActivity extends Activity {
                     + (f.subset ? "  •  Subset" : "  •  Full")
                     + "  •  " + f.encoding
                     + "  •  " + f.glyphCount + " character"
-                    + "  •  page " + f.usedOnPages.toString().replaceAll("[\[\]]", ""),
+                    + "  •  page " + f.usedOnPages.toString().replaceAll("[\\[\\]]", ""),
                     12.5f, MUTED, false));
             if (!f.coverageSample.isEmpty()) {
                 TextView sample = label(f.coverageSample, 15, TEXT, false);
