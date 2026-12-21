@@ -186,7 +186,7 @@ mod tests {
         // Embedded line if a system font existed at sample time; otherwise
         // use a standard line and add Bangla (unencodable in WinAnsi).
         let (block, new_text) = match find_block(&out, "Embedded font line") {
-            Some(b) => (b.clone(), "Embedded font line: ZQXJK added.".to_string()),
+            Some(b) => (b.clone(), "Embedded font line: QWERTY 98765.".to_string()),
             None => {
                 let b = find_block(&out, "Amount due").expect("amount").clone();
                 (b, "Amount due: \u{09E7}\u{09EB}\u{09E6}\u{09E6} taka.".to_string())
@@ -222,7 +222,7 @@ mod tests {
         let re = extract::extract_document(&out_path);
         assert!(re.ok);
         // The new text (or its Latin part) must be extractable again.
-        let needle = if new_text.contains("ZQXJK") { "ZQXJK" } else { "Amount due" };
+        let needle = if new_text.contains("QWERTY") { "QWERTY" } else { "Amount due" };
         assert!(find_block(&re, needle).is_some(),
                 "re-extract missing '{}'; blocks: {:?}",
                 needle,
@@ -277,7 +277,13 @@ mod tests {
         }
 
         let out = extract::extract_document(&path);
-        let block = find_block(&out, "Secret Title").expect("title block").clone();
+        assert!(out.ok, "extract failed: {:?}", out.error);
+        let block = find_block(&out, "Secret Title")
+            .unwrap_or_else(|| panic!("title block missing; pages={} blocks={:?}",
+                out.pages.len(),
+                out.pages.iter().flat_map(|p| p.blocks.iter().map(|b| b.text.clone()))
+                    .collect::<Vec<_>>()))
+            .clone();
         assert!(!block.locations.is_empty(), "block must carry operator locations");
         let edit = EditIn {
             edit_type: 0,
