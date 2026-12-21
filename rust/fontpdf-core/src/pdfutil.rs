@@ -430,7 +430,7 @@ pub fn load_font(doc: &Document, resource_name: &str, font_obj: &Object) -> Opti
     };
     if let Some(tu) = dict_get(doc, dict, b"ToUnicode") {
         if let Object::Stream(stream) = tu {
-            if let Ok(data) = stream.decompressed_content() {
+            let data = stream_bytes(stream); if !data.is_empty() {
                 font.to_unicode = encoding::parse_tounicode(&data);
             }
         }
@@ -460,5 +460,15 @@ pub fn resource_fonts(doc: &Document, resources: &Dictionary) -> HashMap<String,
 pub fn compress_if_large(stream: &mut lopdf::Stream) {
     if stream.content.len() > 512 {
         let _ = stream.compress();
+    }
+}
+
+/// Raw bytes of a stream, decompressing if needed. Unfiltered streams
+/// (some producers write them plain) fall back to the stored content —
+/// lopdf's decompressed_content errors when no Filter is present.
+pub fn stream_bytes(stream: &lopdf::Stream) -> Vec<u8> {
+    match stream.decompressed_content() {
+        Ok(data) => data,
+        Err(_) => stream.content.clone(),
     }
 }
