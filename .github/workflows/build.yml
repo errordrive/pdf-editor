@@ -1,4 +1,4 @@
-name: Android CI — FontPDF Editor
+name: Android CI — FontPDF Editor (Rust + C++)
 
 # MANUAL ONLY — do NOT run on push.
 # Files upload one-by-one via the Contents API; a push trigger would
@@ -20,10 +20,9 @@ jobs:
           distribution: temurin
           java-version: "17"
 
-      # Do NOT use android-actions/setup-android@v3 (obsolete tools pkg).
-      # Install SDK 34 pieces with sdkmanager directly, each package
-      # as its own quoted argument.
-      - name: Install Android SDK 34
+      # Install SDK 34 + NDK + CMake with sdkmanager directly,
+      # each package as its own quoted argument.
+      - name: Install Android SDK 34, NDK, CMake
         run: |
           SDK_HOME="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
           echo "SDK_HOME=$SDK_HOME"
@@ -34,17 +33,56 @@ jobs:
           echo "sdkmanager: $SDKMANAGER"
           test -x "$SDKMANAGER"
           yes | "$SDKMANAGER" --licenses
-          "$SDKMANAGER" "platform-tools" "platforms;android-34" "build-tools;34.0.0"
+          "$SDKMANAGER" "platform-tools" "platforms;android-34" "build-tools;34.0.0" "ndk;26.3.11579264" "cmake;3.22.1"
+          echo "ANDROID_NDK_HOME=$SDK_HOME/ndk/26.3.11579264" >> "$GITHUB_ENV"
+
+      - name: Install Rust stable + Android targets
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustup target add aarch64-linux-android armv7-linux-androideabi
+          rustc --version
+          cargo --version
+
+      # Host tests for the Rust PDF engine (extraction, exact-tier edit,
+      # matched-tier fallback) must pass before the APK build.
+      - name: Rust core tests (host)
+        working-directory: rust/fontpdf-core
+        run: cargo test -- --nocapture
+
+      - name: Build Rust core for Android ABIs
+        run: |
+          NDK_BIN="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          ls "$NDK_BIN" | head
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$NDK_BIN/aarch64-linux-android26-clang"
+          export CARGO_TARGET_ARMV7_LINUX_ANDROIDEABI_LINKER="$NDK_BIN/armv7a-linux-androideabi26-clang"
+          export AR_aarch64_linux_android="$NDK_BIN/llvm-ar"
+          export AR_armv7_linux_androideabi="$NDK_BIN/llvm-ar"
+          export CC_aarch64_linux_android="$NDK_BIN/aarch64-linux-android26-clang"
+          export CC_armv7_linux_androideabi="$NDK_BIN/armv7a-linux-androideabi26-clang"
+          cd rust/fontpdf-core
+          cargo build --release --target aarch64-linux-android
+          cargo build --release --target armv7-linux-androideabi
+          cd ../..
+          mkdir -p app/src/main/cpp/rust-libs/arm64-v8a app/src/main/cpp/rust-libs/armeabi-v7a
+          cp rust/fontpdf-core/target/aarch64-linux-android/release/libfontpdf_core.a \
+             app/src/main/cpp/rust-libs/arm64-v8a/
+          cp rust/fontpdf-core/target/armv7-linux-androideabi/release/libfontpdf_core.a \
+             app/src/main/cpp/rust-libs/armeabi-v7a/
+          ls -la app/src/main/cpp/rust-libs/arm64-v8a app/src/main/cpp/rust-libs/armeabi-v7a
 
       - uses: gradle/actions/setup-gradle@v3
         with:
           gradle-version: "8.9"
 
-      - name: Build debug APK
+      - name: Build debug APK (C++ JNI + Rust core via CMake)
         run: gradle assembleDebug --no-daemon --stacktrace
 
       - name: Rename APK
-        run: cp app/build/outputs/apk/debug/app-debug.apk FontPDF-Editor-v1.0.0.apk
+        run: cp app/build/outputs/apk/debug/app-debug.apk FontPDF-Editor-v2.0.0.apk
+
+      - name: Verify native libs inside APK
+        run: unzip -l FontPDF-Editor-v2.0.0.apk | grep -E "lib/.*\.so" || true
 
       # Artifact storage quota on this account is full, so the APK is
       # published as a GitHub Release asset (does not use artifact
@@ -53,15 +91,15 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create v1.0.0 FontPDF-Editor-v1.0.0.apk \
-            --title "FontPDF Editor v1.0.0" \
-            --notes "Android PDF editor that edits existing text while keeping the existing font (Exact font reuse, Matched system font fallback). Open a PDF or create the sample, tap a highlighted line, edit, Save As." \
-          || gh release upload v1.0.0 FontPDF-Editor-v1.0.0.apk --clobber
+          gh release create v2.0.0 FontPDF-Editor-v2.0.0.apk \
+            --title "FontPDF Editor v2.0.0 (Rust + C++)" \
+            --notes "Rust PDF engine + C++ JNI/color analysis + Java shell. Edits existing PDF text keeping the existing font (Exact original-font reuse, Matched system-font embed fallback). Open a PDF or create the sample, tap a highlighted line, edit, Save As." \
+          || gh release upload v2.0.0 FontPDF-Editor-v2.0.0.apk --clobber
 
       - name: Upload APK artifact (best effort)
         continue-on-error: true
         uses: actions/upload-artifact@v4
         with:
           name: fontpdf-editor-debug
-          path: FontPDF-Editor-v1.0.0.apk
+          path: FontPDF-Editor-v2.0.0.apk
           retention-days: 14
