@@ -453,3 +453,12 @@ pub fn resource_fonts(doc: &Document, resources: &Dictionary) -> HashMap<String,
     }
     out
 }
+
+/// Compress a stream only when it is large enough to benefit.
+/// (lopdf's compress on tiny streams produced streams our own reader
+/// could not decompress back; plain small streams are always safe.)
+pub fn compress_if_large(stream: &mut lopdf::Stream) {
+    if stream.content.len() > 512 {
+        let _ = stream.compress();
+    }
+}
