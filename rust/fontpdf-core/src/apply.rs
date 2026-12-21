@@ -413,7 +413,7 @@ pub fn apply_edits(in_path: &str, out_path: &str, edits: &[EditIn]) -> ApplyOut 
     for (page_idx, mut content) in appended {
         content.push_str("Q\n");
         let page_id = pages[page_idx];
-        if let Err(err) = doc.add_page_content(page_id, content.into_bytes()) {
+        if let Err(err) = doc.add_page_contents(page_id, content.into_bytes()) {
             return ApplyOut::err(format!("Could not append added text: {}", err));
         }
     }
