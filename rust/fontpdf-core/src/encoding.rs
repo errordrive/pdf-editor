@@ -105,7 +105,7 @@ fn tokenize_cmap(text: &str) -> Vec<String> {
     let mut i = 0;
     while i < bytes.len() {
         let c = bytes[i] as char;
-        if c == '<' && i + 1 < bytes.len() && bytes[i + 1] != '<' {
+        if c == '<' && i + 1 < bytes.len() && bytes[i + 1] != b'<' {
             let start = i;
             while i < bytes.len() && bytes[i] != b'>' {
                 i += 1;
