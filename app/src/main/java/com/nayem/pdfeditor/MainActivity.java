@@ -5,7 +5,10 @@ import android.content.Intent;
 import android.graphics.Bitmap;
 import android.graphics.Color;
 import android.graphics.Typeface;
+import android.content.res.ColorStateList;
+import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
+import android.graphics.drawable.RippleDrawable;
 import android.graphics.pdf.PdfRenderer;
 import android.net.Uri;
 import android.os.Bundle;
@@ -20,6 +23,9 @@ import android.widget.CheckBox;
 import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.HorizontalScrollView;
+import android.widget.ImageButton;
+import android.widget.ImageView;
+import android.widget.ProgressBar;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
@@ -30,7 +36,6 @@ import java.io.FileOutputStream;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.util.ArrayList;
-import java.util.Arrays;
 import java.util.List;
 import java.util.Locale;
 
@@ -50,6 +55,11 @@ public final class MainActivity extends Activity {
     private static final int MUTED = 0xFF9AA3B2;
     private static final int ACCENT = 0xFFF43F5E;
     private static final int TEAL = 0xFF2DD4BF;
+    // Design tokens (one product look): neutrals + single accent.
+    private static final int SURFACE = 0xFF171C28;
+    private static final int BORDER = 0xFF2A3247;
+    private static final float RADIUS_BTN = 14f;
+    private static final float RADIUS_CARD = 16f;
 
     private PdfEngine engine;
     private PdfRenderer renderer;
@@ -75,6 +85,9 @@ public final class MainActivity extends Activity {
     private Button editToggleBtn;
     private Button addToggleBtn;
     private Button editsTabBtn;
+    private ProgressBar progressBar;
+    private View welcomeCard;
+    private final java.util.Map<Integer, Bitmap> pageCache = new java.util.HashMap<>();
 
     // Edit panel
     private LinearLayout panel;
@@ -111,7 +124,7 @@ public final class MainActivity extends Activity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
-        PdfEngine.init(this);
+        // Native stack: Rust PDF engine + C++ JNI/color (see NativeBridge).
         buildUi();
         Intent intent = getIntent();
         if (intent != null && Intent.ACTION_VIEW.equals(intent.getAction())
@@ -150,19 +163,93 @@ public final class MainActivity extends Activity {
         return g;
     }
 
+    private GradientDrawable roundedStroke(int color, float radiusDp, int strokeColor) {
+        GradientDrawable g = new GradientDrawable();
+        g.setColor(color);
+        g.setCornerRadius(dp(radiusDp));
+        if (strokeColor != 0) g.setStroke(Math.max(1, dp(1)), strokeColor);
+        return g;
+    }
+
+    private RippleDrawable ripple(GradientDrawable bg) {
+        return new RippleDrawable(ColorStateList.valueOf(0x33FFFFFF), bg, null);
+    }
+
+    private void pressFeedback(View v) {
+        v.setOnTouchListener((view, event) -> {
+            switch (event.getActionMasked()) {
+                case android.view.MotionEvent.ACTION_DOWN:
+                    view.animate().scaleX(0.97f).scaleY(0.97f).setDuration(90).start();
+                    break;
+                case android.view.MotionEvent.ACTION_UP:
+                case android.view.MotionEvent.ACTION_CANCEL:
+                    view.animate().scaleX(1f).scaleY(1f).setDuration(140).start();
+                    break;
+            }
+            return false;
+        });
+    }
+
+    private Drawable icon(int res, int tint, int sizeDp) {
+        Drawable d = getDrawable(res);
+        if (d == null) return null;
+        d = d.mutate();
+        d.setTint(tint);
+        int px = dp(sizeDp);
+        d.setBounds(0, 0, px, px);
+        return d;
+    }
+
+    /** Premium button: primary accent / secondary surface+hairline, ripple,
+     *  press scale, 48dp touch target, medium type with letter spacing. */
     private Button pill(String label, boolean accent) {
+        return pillIcon(label, 0, accent);
+    }
+
+    private Button pillIcon(String label, int iconRes, boolean accent) {
         Button b = new Button(this);
         b.setText(label);
-        b.setTextSize(13);
+        b.setTextSize(13.5f);
         b.setAllCaps(false);
+        b.setLetterSpacing(0.02f);
+        b.setTypeface(android.graphics.Typeface.create("sans-serif-medium",
+                android.graphics.Typeface.NORMAL));
         b.setTextColor(accent ? Color.WHITE : TEXT);
-        b.setBackground(rounded(accent ? ACCENT : CARD2, 10));
-        b.setPadding(dp(12), dp(6), dp(12), dp(6));
-        b.setMinHeight(dp(38));
+        b.setBackground(ripple(roundedStroke(accent ? ACCENT : CARD2,
+                RADIUS_BTN, accent ? 0 : BORDER)));
+        b.setPadding(dp(14), dp(8), dp(14), dp(8));
+        b.setMinHeight(dp(48));
+        b.setElevation(accent ? dp(3) : dp(1));
+        b.setStateListAnimator(null);
+        if (iconRes != 0) {
+            b.setCompoundDrawables(icon(iconRes, accent ? Color.WHITE : TEXT, 19),
+                    null, null, null);
+            b.setCompoundDrawablePadding(dp(7));
+        }
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         lp.setMargins(dp(3), dp(3), dp(3), dp(3));
         b.setLayoutParams(lp);
+        pressFeedback(b);
+        return b;
+    }
+
+    private ImageButton iconButton(int iconRes, String desc, boolean accent) {
+        ImageButton b = new ImageButton(this);
+        b.setImageDrawable(icon(iconRes, accent ? Color.WHITE : TEXT, 22));
+        b.setContentDescription(desc);
+        GradientDrawable bg = new GradientDrawable();
+        bg.setShape(GradientDrawable.OVAL);
+        bg.setColor(accent ? ACCENT : CARD2);
+        if (!accent) bg.setStroke(Math.max(1, dp(1)), BORDER);
+        b.setBackground(ripple(bg));
+        b.setMinimumWidth(dp(48));
+        b.setMinimumHeight(dp(48));
+        b.setPadding(dp(12), dp(12), dp(12), dp(12));
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(dp(48), dp(48));
+        lp.setMargins(dp(3), dp(3), dp(3), dp(3));
+        b.setLayoutParams(lp);
+        pressFeedback(b);
         return b;
     }
 
@@ -180,31 +267,57 @@ public final class MainActivity extends Activity {
         root.setOrientation(LinearLayout.VERTICAL);
         root.setBackgroundColor(BG);
 
-        // Header
+        // Slim top app bar: mark + title/doc + save/share icon actions
         LinearLayout header = new LinearLayout(this);
-        header.setOrientation(LinearLayout.VERTICAL);
-        header.setPadding(dp(16), dp(14), dp(16), dp(4));
-        header.addView(label("FontPDF Editor", 21, TEXT, true));
-        fileLabel = label("Existing font rekhe PDF text edit korun", 12.5f, MUTED, false);
-        header.addView(fileLabel);
+        header.setOrientation(LinearLayout.HORIZONTAL);
+        header.setGravity(Gravity.CENTER_VERTICAL);
+        header.setPadding(dp(14), dp(12), dp(10), dp(2));
+        ImageView mark = new ImageView(this);
+        mark.setImageDrawable(icon(R.drawable.ic_logo, Color.WHITE, 24));
+        mark.setBackground(rounded(ACCENT, 12));
+        mark.setPadding(dp(9), dp(9), dp(9), dp(9));
+        LinearLayout.LayoutParams markLp = new LinearLayout.LayoutParams(dp(44), dp(44));
+        markLp.setMargins(0, 0, dp(11), 0);
+        mark.setLayoutParams(markLp);
+        header.addView(mark);
+        LinearLayout titleCol = new LinearLayout(this);
+        titleCol.setOrientation(LinearLayout.VERTICAL);
+        titleCol.setLayoutParams(new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        titleCol.addView(label("FontPDF Editor", 19, TEXT, true));
+        fileLabel = label("Existing font rekhe, in-place PDF text edit", 12, MUTED, false);
+        titleCol.addView(fileLabel);
+        header.addView(titleCol);
+        ImageButton saveBtn = iconButton(R.drawable.ic_save, "Save As", false);
+        saveBtn.setOnClickListener(v -> startSave());
+        ImageButton shareBtn = iconButton(R.drawable.ic_share, "Share", false);
+        shareBtn.setOnClickListener(v -> shareEdited());
+        header.addView(saveBtn);
+        header.addView(shareBtn);
         root.addView(header);
 
-        // Top actions
+        // Slim loading indicator (native work runs off the UI thread)
+        progressBar = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
+        progressBar.setIndeterminate(true);
+        progressBar.setVisibility(View.GONE);
+        progressBar.setLayoutParams(new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(3)));
+        root.addView(progressBar);
+
+        // Open / Sample actions
         LinearLayout actions = new LinearLayout(this);
         actions.setOrientation(LinearLayout.HORIZONTAL);
-        actions.setPadding(dp(10), dp(2), dp(10), dp(2));
-        Button openBtn = pill("Open PDF", true);
+        actions.setPadding(dp(10), dp(4), dp(10), dp(2));
+        Button openBtn = pillIcon("Open PDF", R.drawable.ic_folder, true);
+        openBtn.setLayoutParams(new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1.2f));
         openBtn.setOnClickListener(v -> pickPdf());
-        Button sampleBtn = pill("Sample PDF", false);
+        Button sampleBtn = pillIcon("Sample PDF", R.drawable.ic_sample, false);
+        sampleBtn.setLayoutParams(new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         sampleBtn.setOnClickListener(v -> createSample());
-        Button saveBtn = pill("Save As", false);
-        saveBtn.setOnClickListener(v -> startSave());
-        Button shareBtn = pill("Share", false);
-        shareBtn.setOnClickListener(v -> shareEdited());
         actions.addView(openBtn);
         actions.addView(sampleBtn);
-        actions.addView(saveBtn);
-        actions.addView(shareBtn);
         root.addView(actions);
 
         // Content sections
@@ -227,12 +340,17 @@ public final class MainActivity extends Activity {
         tabs.setBackgroundColor(CARD);
         tabs.setPadding(dp(6), dp(6), dp(6), dp(10));
         String[] names = {"Editor", "Edits", "Fonts", "Help"};
+        int[] tabIcons = {R.drawable.ic_editor, R.drawable.ic_list,
+                R.drawable.ic_fonts, R.drawable.ic_help};
         tabButtons = new Button[4];
         for (int i = 0; i < 4; i++) {
             final int idx = i;
-            Button b = pill(names[i], false);
+            Button b = pillIcon(names[i], tabIcons[i], false);
             b.setLayoutParams(new LinearLayout.LayoutParams(0,
                     ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+            b.setCompoundDrawables(null, icon(tabIcons[i], TEXT, 21), null, null);
+            b.setCompoundDrawablePadding(dp(2));
+            b.setPadding(dp(4), dp(7), dp(4), dp(7));
             b.setOnClickListener(v -> showSection(idx));
             tabButtons[i] = b;
             tabs.addView(b);
@@ -251,10 +369,21 @@ public final class MainActivity extends Activity {
         editsSection.setVisibility(idx == 1 ? View.VISIBLE : View.GONE);
         fontsSection.setVisibility(idx == 2 ? View.VISIBLE : View.GONE);
         helpSection.setVisibility(idx == 3 ? View.VISIBLE : View.GONE);
+        int[] tabIcons = {R.drawable.ic_editor, R.drawable.ic_list,
+                R.drawable.ic_fonts, R.drawable.ic_help};
         for (int i = 0; i < tabButtons.length; i++) {
-            tabButtons[i].setBackground(rounded(i == idx ? ACCENT : CARD2, 10));
-            tabButtons[i].setTextColor(i == idx ? Color.WHITE : TEXT);
+            boolean active = i == idx;
+            // Active tab: accent pill indicator + white icon/label.
+            tabButtons[i].setBackground(ripple(roundedStroke(
+                    active ? ACCENT : CARD, 16, 0)));
+            tabButtons[i].setTextColor(active ? Color.WHITE : MUTED);
+            tabButtons[i].setCompoundDrawables(null,
+                    icon(tabIcons[i], active ? Color.WHITE : MUTED, 21), null, null);
+            tabButtons[i].setCompoundDrawablePadding(dp(2));
         }
+        View[] sections = {editorSection, editsSection, fontsSection, helpSection};
+        sections[idx].setAlpha(0f);
+        sections[idx].animate().alpha(1f).setDuration(180).start();
         if (idx == 1) refreshEditsSection();
         if (idx == 2) refreshFontsSection();
     }
@@ -270,32 +399,37 @@ public final class MainActivity extends Activity {
         bar.setOrientation(LinearLayout.HORIZONTAL);
         bar.setGravity(Gravity.CENTER_VERTICAL);
         bar.setPadding(dp(10), dp(2), dp(10), dp(2));
-        Button prev = pill("‹ Prev", false);
+        Button prev = pillIcon("", R.drawable.ic_chev_left, false);
         prev.setOnClickListener(v -> goPage(currentPage - 1));
         pageLabel = label("Page – / –", 13, TEXT, true);
         pageLabel.setPadding(dp(8), 0, dp(8), 0);
-        Button next = pill("Next ›", false);
+        Button next = pillIcon("", R.drawable.ic_chev_right, false);
         next.setOnClickListener(v -> goPage(currentPage + 1));
-        editToggleBtn = pill("Edit mode: ON", false);
+        editToggleBtn = pillIcon("Edit", R.drawable.ic_pencil, false);
         editToggleBtn.setOnClickListener(v -> {
             editMode = !editMode;
             if (editMode) addMode = false;
             syncModeButtons();
         });
-        addToggleBtn = pill("Add text: OFF", false);
+        addToggleBtn = pillIcon("Add text", R.drawable.ic_text_add, false);
         addToggleBtn.setOnClickListener(v -> {
             addMode = !addMode;
             if (addMode) editMode = false;
             syncModeButtons();
         });
-        Button undo = pill("Undo", false);
+        Button undo = pillIcon("", R.drawable.ic_undo, false);
+        undo.setContentDescription("Undo");
         undo.setOnClickListener(v -> undoLast());
+        Button zoomFit = pillIcon("", R.drawable.ic_zoom_fit, false);
+        zoomFit.setContentDescription("Zoom fit");
+        zoomFit.setOnClickListener(v -> pageView.zoomFit());
         bar.addView(prev);
         bar.addView(pageLabel);
         bar.addView(next);
         bar.addView(editToggleBtn);
         bar.addView(addToggleBtn);
         bar.addView(undo);
+        bar.addView(zoomFit);
         hscroll.addView(bar);
         col.addView(hscroll);
 
@@ -305,11 +439,17 @@ public final class MainActivity extends Activity {
         banner.setVisibility(View.GONE);
         col.addView(banner);
 
-        pageView = new PageView(this);
-        pageView.setLayoutParams(new LinearLayout.LayoutParams(
+        FrameLayout stage = new FrameLayout(this);
+        stage.setLayoutParams(new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+        pageView = new PageView(this);
+        pageView.setLayoutParams(new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         pageView.setTapListener((pdfX, pdfYFromTop) -> onPageTap(pdfX, pdfYFromTop));
-        col.addView(pageView);
+        stage.addView(pageView);
+        welcomeCard = buildWelcomeCard();
+        stage.addView(welcomeCard);
+        col.addView(stage);
 
         panel = buildEditPanel();
         panel.setVisibility(View.GONE);
@@ -318,21 +458,87 @@ public final class MainActivity extends Activity {
         return col;
     }
 
+    private View buildWelcomeCard() {
+        LinearLayout card = new LinearLayout(this);
+        card.setOrientation(LinearLayout.VERTICAL);
+        card.setGravity(Gravity.CENTER_HORIZONTAL);
+        card.setBackground(roundedStroke(SURFACE, 20, BORDER));
+        card.setElevation(dp(6));
+        card.setPadding(dp(24), dp(26), dp(24), dp(22));
+        FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.gravity = Gravity.CENTER;
+        lp.setMargins(dp(28), dp(20), dp(28), dp(20));
+        card.setLayoutParams(lp);
+        ImageView mark = new ImageView(this);
+        mark.setImageDrawable(icon(R.drawable.ic_logo, Color.WHITE, 34));
+        mark.setBackground(rounded(ACCENT, 16));
+        mark.setPadding(dp(13), dp(13), dp(13), dp(13));
+        mark.setLayoutParams(new LinearLayout.LayoutParams(dp(64), dp(64)));
+        card.addView(mark);
+        TextView title = label("FontPDF Editor", 21, TEXT, true);
+        title.setGravity(Gravity.CENTER);
+        title.setPadding(0, dp(14), 0, dp(4));
+        card.addView(title);
+        TextView sub = label("Existing font rekhe, background box chara\n"
+                + "in-place PDF text edit korun.", 13.5f, MUTED, false);
+        sub.setGravity(Gravity.CENTER);
+        sub.setLineSpacing(dp(3), 1f);
+        card.addView(sub);
+        Button open = pillIcon("Open PDF", R.drawable.ic_folder, true);
+        open.setLayoutParams(new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        open.setOnClickListener(v -> pickPdf());
+        card.addView(open);
+        Button sample = pillIcon("Sample PDF diye try korun", R.drawable.ic_sample, false);
+        sample.setLayoutParams(new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        sample.setOnClickListener(v -> createSample());
+        card.addView(sample);
+        TextView hint = label("Rust engine + C++ color analysis · Java shell", 11.5f, MUTED, false);
+        hint.setGravity(Gravity.CENTER);
+        hint.setPadding(0, dp(10), 0, 0);
+        card.addView(hint);
+        return card;
+    }
+
+    private void setLoading(boolean loading) {
+        if (progressBar != null) {
+            progressBar.setVisibility(loading ? View.VISIBLE : View.GONE);
+        }
+    }
+
     private void syncModeButtons() {
-        editToggleBtn.setText("Edit mode: " + (editMode ? "ON" : "OFF"));
-        editToggleBtn.setBackground(rounded(editMode ? TEAL : CARD2, 10));
+        editToggleBtn.setBackground(ripple(roundedStroke(
+                editMode ? TEAL : CARD2, RADIUS_BTN, editMode ? 0 : BORDER)));
         editToggleBtn.setTextColor(editMode ? 0xFF06231F : TEXT);
-        addToggleBtn.setText("Add text: " + (addMode ? "ON" : "OFF"));
-        addToggleBtn.setBackground(rounded(addMode ? TEAL : CARD2, 10));
+        editToggleBtn.setCompoundDrawables(
+                icon(R.drawable.ic_pencil, editMode ? 0xFF06231F : TEXT, 19), null, null, null);
+        addToggleBtn.setBackground(ripple(roundedStroke(
+                addMode ? TEAL : CARD2, RADIUS_BTN, addMode ? 0 : BORDER)));
         addToggleBtn.setTextColor(addMode ? 0xFF06231F : TEXT);
+        addToggleBtn.setCompoundDrawables(
+                icon(R.drawable.ic_text_add, addMode ? 0xFF06231F : TEXT, 19), null, null, null);
         if (pageView != null) pageView.setShowBlocks(editMode);
     }
 
     private LinearLayout buildEditPanel() {
         LinearLayout p = new LinearLayout(this);
         p.setOrientation(LinearLayout.VERTICAL);
-        p.setBackgroundColor(CARD);
-        p.setPadding(dp(14), dp(10), dp(14), dp(12));
+        GradientDrawable sheetBg = new GradientDrawable();
+        sheetBg.setColor(SURFACE);
+        sheetBg.setCornerRadii(new float[]{dp(22), dp(22), dp(22), dp(22), 0, 0, 0, 0});
+        sheetBg.setStroke(Math.max(1, dp(1)), BORDER);
+        p.setBackground(sheetBg);
+        p.setElevation(dp(10));
+        p.setPadding(dp(16), dp(8), dp(16), dp(14));
+        View handle = new View(this);
+        handle.setBackground(rounded(0xFF3A4358, 3));
+        LinearLayout.LayoutParams handleLp = new LinearLayout.LayoutParams(dp(44), dp(5));
+        handleLp.gravity = Gravity.CENTER_HORIZONTAL;
+        handleLp.setMargins(0, dp(2), 0, dp(10));
+        handle.setLayoutParams(handleLp);
+        p.addView(handle);
 
         LinearLayout titleRow = new LinearLayout(this);
         titleRow.setOrientation(LinearLayout.HORIZONTAL);
@@ -445,15 +651,15 @@ public final class MainActivity extends Activity {
 
         LinearLayout buttons = new LinearLayout(this);
         buttons.setOrientation(LinearLayout.HORIZONTAL);
-        Button apply = pill("Apply", true);
+        Button apply = pillIcon("Apply", R.drawable.ic_check, true);
         apply.setLayoutParams(new LinearLayout.LayoutParams(0,
                 ViewGroup.LayoutParams.WRAP_CONTENT, 1.4f));
         apply.setOnClickListener(v -> applyPanel());
-        deleteBtn = pill("Delete text", false);
+        deleteBtn = pillIcon("Delete", R.drawable.ic_trash, false);
         deleteBtn.setLayoutParams(new LinearLayout.LayoutParams(0,
                 ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         deleteBtn.setOnClickListener(v -> deletePanel());
-        Button cancel = pill("Cancel", false);
+        Button cancel = pillIcon("Cancel", R.drawable.ic_close, false);
         cancel.setLayoutParams(new LinearLayout.LayoutParams(0,
                 ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         cancel.setOnClickListener(v -> hidePanel());
@@ -499,14 +705,23 @@ public final class MainActivity extends Activity {
                 + "• Standard match — system font pawa jayni, PDF-er standard Times/Helvetica/Courier use hoyeche.\n\n"
                 + "Add text mode-e page-er jekono jaygay tap kore notun text bosano jay. "
                 + "Pinch kore zoom, double-tap-e zoom reset.\n\n"
-                + "Honest limits (v1)\n\n"
+                + "Honest limits (v2)\n\n"
                 + "• Scanned/photo PDF-e extractable text thake na, tai edit mode-e block ashbe na. "
                 + "Add text overlay tokhono kaj korbe. OCR v1-e nai.\n"
                 + "• Password-protected PDF khula jabe na.\n"
-                + "• Text-er pichone photo/gradient thakle purono text dhaka deyar box ta halka dekhate pare — "
-                + "panel-e warning ashbe.\n"
+                + "• Edit hoy in-place: original text operator tai rewrite hoy, pichone kono "
+                + "background box boshe na. Photo/gradient/color background hুবহু thake.\n"
+                + "• Lomba text dile pasher text shore jabe na (reflow nai) — Fit width ON thakle "
+                + "scale hoye original jaygay-i bosbe.\n"
                 + "• Bangla juktakkhor shaping PDF engine-e perfect nao hote pare; save kore khule check korun.\n"
-                + "• Edit save korar age preview-te dekhabe; final result Save As kore khule verify korun.\n",
+                + "• Matched font use hole phone-er system font file-ti PDF-e embed hoy, "
+                + "tai file size kichuta barte pare.\n"
+                + "• Edit save korar age preview-te dekhabe; final result Save As kore khule verify korun.\n\n"
+                + "Engine stack (v2.0.0)\n\n"
+                + "• Rust core — PDF text/font extraction ar font-preserving edit engine.\n"
+                + "• C++ — JNI bridge ar page bitmap theke background/text color analysis.\n"
+                + "• Java shell — shudhu UI, file picker ar page preview.\n"
+                + "Native version: " + nativeVersion() + "\n",
                 14, TEXT, false);
         t.setPadding(dp(16), dp(14), dp(16), dp(24));
         t.setLineSpacing(dp(3), 1f);
@@ -526,13 +741,22 @@ public final class MainActivity extends Activity {
     }
 
     private void createSample() {
+        setLoading(true);
         toast("Sample PDF toiri hocche…");
         new Thread(() -> {
             try {
-                byte[] bytes = PdfEngine.makeSamplePdf();
+                File sample = new File(getCacheDir(), "sample.pdf");
+                PdfEngine.makeSamplePdf(sample);
+                byte[] bytes;
+                try (InputStream in = new java.io.FileInputStream(sample)) {
+                    bytes = PdfEngine.readAll(in);
+                }
                 runOnUiThread(() -> openBytes(bytes, "Sample.pdf"));
             } catch (Exception e) {
-                runOnUiThread(() -> toast("Sample failed: " + e.getMessage()));
+                runOnUiThread(() -> {
+                    setLoading(false);
+                    toast("Sample failed: " + e.getMessage());
+                });
             }
         }).start();
     }
@@ -564,15 +788,18 @@ public final class MainActivity extends Activity {
     }
 
     private void openBytes(byte[] bytes, String name) {
-        toast("Text + font scan hocche…");
+        setLoading(true);
+        toast("Rust engine diye text + font scan hocche…");
         new Thread(() -> {
             try {
-                PdfEngine eng = PdfEngine.open(bytes);
                 File cache = new File(getCacheDir(), "current.pdf");
                 try (OutputStream os = new FileOutputStream(cache)) {
                     os.write(bytes);
                 }
+                PdfEngine eng = PdfEngine.open(cache);
                 runOnUiThread(() -> {
+                    setLoading(false);
+                    if (welcomeCard != null) welcomeCard.setVisibility(View.GONE);
                     closeDoc();
                     engine = eng;
                     docName = name;
@@ -606,11 +833,15 @@ public final class MainActivity extends Activity {
                 });
             } catch (PdfEngine.EncryptedException e) {
                 runOnUiThread(() -> {
+                    setLoading(false);
                     showBanner(e.getMessage());
                     toast(e.getMessage());
                 });
             } catch (Exception e) {
-                runOnUiThread(() -> toast("PDF khula jayni: " + e.getMessage()));
+                runOnUiThread(() -> {
+                    setLoading(false);
+                    toast("PDF khula jayni: " + e.getMessage());
+                });
             }
         }).start();
     }
@@ -626,6 +857,7 @@ public final class MainActivity extends Activity {
             try { rendererFd.close(); } catch (Exception ignored) { }
             rendererFd = null;
         }
+        pageCache.clear();
         if (engine != null) { engine.close(); engine = null; }
     }
 
@@ -643,8 +875,16 @@ public final class MainActivity extends Activity {
             pageLabel.setText("Page – / –");
             return;
         }
-        pageLabel.setText("Page " + (currentPage + 1) + " / " + engine.pageCount());
+        pageLabel.setText((currentPage + 1) + " / " + engine.pageCount());
         final int page = currentPage;
+        Bitmap cached = pageCache.get(page);
+        if (cached != null) {
+            pageView.setPage(cached, engine.pageWidth(page), engine.pageHeight(page),
+                    engine.blocks(page), editsForPage(page));
+            syncModeButtons();
+            prefetchNeighbors(page);
+            return;
+        }
         final float pw = engine.pageWidth(page);
         final float ph = engine.pageHeight(page);
         new Thread(() -> {
@@ -669,11 +909,51 @@ public final class MainActivity extends Activity {
             }
             final Bitmap result = bmp;
             runOnUiThread(() -> {
+                if (result != null) {
+                    pageCache.put(page, result);
+                    // Keep only current ±1 in memory.
+                    pageCache.keySet().retainAll(java.util.Arrays.asList(
+                            page - 1, page, page + 1));
+                }
                 if (engine == null || page != currentPage) return;
                 pageView.setPage(result, pw, ph, engine.blocks(page), editsForPage(page));
                 syncModeButtons();
+                prefetchNeighbors(page);
             });
         }).start();
+    }
+
+    /** Render current ±1 pages into cache off the UI thread. */
+    private void prefetchNeighbors(int page) {
+        if (engine == null || renderer == null) return;
+        for (int p : new int[]{page - 1, page + 1}) {
+            if (p < 0 || p >= engine.pageCount() || pageCache.containsKey(p)) continue;
+            final int target = p;
+            final float pw = engine.pageWidth(p);
+            final float ph = engine.pageHeight(p);
+            new Thread(() -> {
+                synchronized (MainActivity.this) {
+                    if (renderer == null || target >= renderer.getPageCount()) return;
+                    if (pageCache.containsKey(target)) return;
+                    int targetW = Math.min(1800, Math.max(900,
+                            (int) (getResources().getDisplayMetrics().widthPixels * 1.6f)));
+                    int targetH = (int) (targetW * ph / pw);
+                    if (targetH > 2600) {
+                        targetH = 2600;
+                        targetW = (int) (targetH * pw / ph);
+                    }
+                    Bitmap bmp = Bitmap.createBitmap(targetW, targetH, Bitmap.Config.ARGB_8888);
+                    bmp.eraseColor(Color.WHITE);
+                    PdfRenderer.Page rp = renderer.openPage(target);
+                    try {
+                        rp.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY);
+                    } finally {
+                        rp.close();
+                    }
+                    runOnUiThread(() -> pageCache.put(target, bmp));
+                }
+            }).start();
+        }
     }
 
     private List<PdfEngine.Edit> editsForPage(int page) {
@@ -711,7 +991,7 @@ public final class MainActivity extends Activity {
             panelWarn.setVisibility(View.GONE);
             syncSizeLabel();
             updateBadge();
-            panel.setVisibility(View.VISIBLE);
+            showPanel();
             panelText.requestFocus();
             return;
         }
@@ -767,13 +1047,10 @@ public final class MainActivity extends Activity {
                 + (b.bold ? " Bold" : "") + (b.italic ? " Italic" : "")
                 + "  •  " + trimNum(b.fontSize) + " pt"
                 + (PdfEngine.isSubsetName(b.fontName) ? "  •  subset" : ""));
-        if (!sampledBgUniform) {
-            panelWarn.setText("Warning: text-er pichoner background uniform na "
-                    + "(photo/gradient). Purono text dhaka box halka dekhate pare.");
-            panelWarn.setVisibility(View.VISIBLE);
-        } else {
-            panelWarn.setVisibility(View.GONE);
-        }
+        panelWarn.setText("In-place edit: original operator tai bodlabe, "
+                + "pichone kono background box bosbe na — background jemon ache temon-i thakbe."
+                + (b.inForm ? " (Text-ti Form XObject-er vitore; shekhanei edit hobe.)" : ""));
+        panelWarn.setVisibility(View.VISIBLE);
         panelText.setText(prefill);
         panelText.setSelection(panelText.getText().length());
         styleRow.setVisibility(View.GONE);
@@ -783,7 +1060,7 @@ public final class MainActivity extends Activity {
         syncSizeLabel();
         updateBadge();
         pageView.setSelected(b);
-        panel.setVisibility(View.VISIBLE);
+        showPanel();
         panelText.requestFocus();
     }
 
@@ -812,16 +1089,27 @@ public final class MainActivity extends Activity {
         String text = panelText.getText().toString();
         int kind = PdfEngine.hasBangla(text) && !pendingAdd
                 ? PdfEngine.KIND_BANGLA : panelKind;
-        int tier = PdfEngine.previewTier(
-                pendingBlock != null ? pendingBlock.font : null,
-                text, kind, panelBold, panelItalic);
+        int tier = PdfEngine.previewTier(pendingBlock, text, kind, panelBold, panelItalic);
         String labelText;
         int color;
         if (tier == PdfEngine.TIER_EXACT) { labelText = "Exact font"; color = 0xFF047857; }
         else if (tier == PdfEngine.TIER_MATCHED) { labelText = "Matched font"; color = 0xFFB45309; }
         else { labelText = "Standard match"; color = 0xFF6B7280; }
         panelBadge.setText(labelText);
-        panelBadge.setBackground(rounded(color, 8));
+        panelBadge.setBackground(rounded(color, 999));
+        panelBadge.setCompoundDrawables(icon(
+                tier == PdfEngine.TIER_EXACT ? R.drawable.ic_check : R.drawable.ic_swap,
+                Color.WHITE, 14), null, null, null);
+        panelBadge.setCompoundDrawablePadding(dp(4));
+    }
+
+    private void showPanel() {
+        panel.setVisibility(View.VISIBLE);
+        panel.setTranslationY(dp(36));
+        panel.setAlpha(0f);
+        panel.animate().translationY(0f).alpha(1f).setDuration(230)
+                .setInterpolator(new android.view.animation.DecelerateInterpolator())
+                .start();
     }
 
     private void hidePanel() {
@@ -870,7 +1158,14 @@ public final class MainActivity extends Activity {
             e.fontName = b.fontName;
             e.bgColor = sampledBgColor;
             e.bgUniform = sampledBgUniform;
-            e.tier = PdfEngine.previewTier(b.font, newText, e.kind, e.bold, e.italic);
+            e.tier = PdfEngine.previewTier(b, newText, e.kind, e.bold, e.italic);
+            e.resourceName = b.resourceName;
+            e.locationsJson = b.locationsJson;
+            e.origFontSize = b.fontSize;
+            e.rawFontSize = b.rawFontSize;
+            e.origTz = b.origTz;
+            e.origColor = 0xFF000000 | b.colorRgb;
+            if (panelColorAuto) e.textColor = e.origColor;
         } else {
             return;
         }
@@ -894,11 +1189,17 @@ public final class MainActivity extends Activity {
         e.height = b.height;
         e.fontSize = b.fontSize;
         e.fontName = b.fontName;
+        e.resourceName = b.resourceName;
         e.kind = b.kind;
         e.bold = b.bold;
         e.italic = b.italic;
         e.bgColor = sampledBgColor;
         e.bgUniform = sampledBgUniform;
+        e.locationsJson = b.locationsJson;
+        e.origFontSize = b.fontSize;
+        e.rawFontSize = b.rawFontSize;
+        e.origTz = b.origTz;
+        e.origColor = 0xFF000000 | b.colorRgb;
         e.tier = PdfEngine.TIER_EXACT;
         edits.add(e);
         afterEditsChanged();
@@ -952,56 +1253,22 @@ public final class MainActivity extends Activity {
         int y1 = clamp((int) ((topPts + b.height * 1.15f) * sy), 0, bmp.getHeight() - 1);
         if (x1 <= x0 || y1 <= y0) return;
 
-        // Background: median of border pixels just outside the box.
-        List<Integer> border = new ArrayList<>();
-        int m = Math.max(2, (int) (3 * sx));
-        for (int x = Math.max(0, x0 - m); x <= Math.min(bmp.getWidth() - 1, x1 + m); x += 2) {
-            if (y0 - m >= 0) border.add(bmp.getPixel(x, y0 - m));
-            if (y1 + m < bmp.getHeight()) border.add(bmp.getPixel(x, y1 + m));
+        // C++ color analysis (color_sample.cpp): detects original ink color
+        // (and background, for info only — in-place edit never paints it).
+        int w = bmp.getWidth();
+        int h = bmp.getHeight();
+        int[] pixels = new int[w * h];
+        bmp.getPixels(pixels, 0, w, 0, 0, w, h);
+        int[] result = NativeBridge.nativeSampleColors(pixels, w, h, x0, y0, x1, y1);
+        if (result != null && result.length == 4) {
+            sampledBgColor = result[0];
+            sampledTextColor = result[1];
+            sampledBgUniform = result[2] != 0;
         }
-        for (int y = y0; y <= y1; y += 2) {
-            if (x0 - m >= 0) border.add(bmp.getPixel(x0 - m, y));
-            if (x1 + m < bmp.getWidth()) border.add(bmp.getPixel(x1 + m, y));
-        }
-        if (!border.isEmpty()) {
-            sampledBgColor = medianColor(border);
-            int spread = 0;
-            for (int c : border) spread = Math.max(spread, colorDist(c, sampledBgColor));
-            sampledBgUniform = spread < 90;
-        }
-
-        // Text color: median of pixels far from background inside the box.
-        List<Integer> ink = new ArrayList<>();
-        for (int y = y0; y <= y1; y += 1) {
-            for (int x = x0; x <= x1; x += 1) {
-                int c = bmp.getPixel(x, y);
-                if (colorDist(c, sampledBgColor) > 110) ink.add(c);
-            }
-        }
-        if (!ink.isEmpty()) sampledTextColor = medianColor(ink);
     }
 
     private static int clamp(int v, int lo, int hi) {
         return Math.max(lo, Math.min(hi, v));
-    }
-
-    private static int colorDist(int a, int b) {
-        int dr = Color.red(a) - Color.red(b);
-        int dg = Color.green(a) - Color.green(b);
-        int db = Color.blue(a) - Color.blue(b);
-        return (int) Math.sqrt(dr * dr + dg * dg + db * db);
-    }
-
-    private static int medianColor(List<Integer> colors) {
-        int n = colors.size();
-        int[] r = new int[n], g = new int[n], bl = new int[n];
-        for (int i = 0; i < n; i++) {
-            r[i] = Color.red(colors.get(i));
-            g[i] = Color.green(colors.get(i));
-            bl[i] = Color.blue(colors.get(i));
-        }
-        Arrays.sort(r); Arrays.sort(g); Arrays.sort(bl);
-        return Color.rgb(r[n / 2], g[n / 2], bl[n / 2]);
     }
 
     // ------------------------------------------------------------------
@@ -1031,7 +1298,12 @@ public final class MainActivity extends Activity {
             if (e.type == PdfEngine.Edit.ADD) title = "Page " + (e.page + 1) + " • Added text";
             else if (e.type == PdfEngine.Edit.DELETE) title = "Page " + (e.page + 1) + " • Deleted";
             else title = "Page " + (e.page + 1) + " • Edited";
-            card.addView(label(title + "   [" + e.tierLabel() + "]", 13, TEAL, true));
+            TextView cardTitle = label(title + "   [" + e.tierLabel() + "]", 13, TEAL, true);
+            cardTitle.setCompoundDrawables(icon(
+                    e.tier == PdfEngine.TIER_EXACT ? R.drawable.ic_check : R.drawable.ic_swap,
+                    TEAL, 16), null, null, null);
+            cardTitle.setCompoundDrawablePadding(dp(6));
+            card.addView(cardTitle);
             if (!e.oldText.isEmpty()) {
                 card.addView(label("Old: " + e.oldText, 13.5f, MUTED, false));
             }
@@ -1040,9 +1312,9 @@ public final class MainActivity extends Activity {
             }
             card.addView(label("Font: " + prettyFontName(e.fontName)
                     + " • " + trimNum(e.fontSize) + " pt"
-                    + (e.bgUniform ? "" : " • background non-uniform"),
+                    + " • in-place, no background box",
                     12, MUTED, false));
-            Button remove = pill("Remove this edit", false);
+            Button remove = pillIcon("Remove this edit", R.drawable.ic_trash, false);
             remove.setOnClickListener(v -> {
                 edits.remove(e);
                 afterEditsChanged();
@@ -1050,7 +1322,7 @@ public final class MainActivity extends Activity {
             card.addView(remove);
             editsList.addView(card);
         }
-        Button save = pill("Save As new PDF", true);
+        Button save = pillIcon("Save As new PDF", R.drawable.ic_save, true);
         save.setOnClickListener(v -> startSave());
         editsList.addView(save);
     }
@@ -1078,7 +1350,10 @@ public final class MainActivity extends Activity {
                     ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
             lp.setMargins(0, 0, 0, dp(10));
             card.setLayoutParams(lp);
-            card.addView(label(prettyFontName(f.name), 15, TEXT, true));
+            TextView fontTitle = label(prettyFontName(f.name), 15, TEXT, true);
+            fontTitle.setCompoundDrawables(icon(R.drawable.ic_fonts, TEAL, 18), null, null, null);
+            fontTitle.setCompoundDrawablePadding(dp(8));
+            card.addView(fontTitle);
             card.addView(label("Type: " + f.type
                     + "  •  " + (f.embedded ? "Embedded" : "Not embedded")
                     + (f.subset ? "  •  Subset (notun letter nao thakte pare)" : "  •  Full")
@@ -1143,7 +1418,8 @@ public final class MainActivity extends Activity {
             openUri(uri);
         } else if (requestCode == REQ_SAVE) {
             if (engine == null) return;
-            toast("Save hocche…");
+            setLoading(true);
+            toast("Rust engine diye in-place save hocche…");
             final List<PdfEngine.Edit> snapshot = new ArrayList<>(edits);
             final PdfEngine eng = engine;
             new Thread(() -> {
@@ -1158,13 +1434,25 @@ public final class MainActivity extends Activity {
                             + exact + " Exact font, " + matched + " Matched/Standard. "
                             + "File-ti khule check korun.";
                     runOnUiThread(() -> {
+                        setLoading(false);
                         toast(msg);
                         afterEditsChanged();
                     });
                 } catch (Exception e) {
-                    runOnUiThread(() -> toast("Save failed: " + e.getMessage()));
+                    runOnUiThread(() -> {
+                        setLoading(false);
+                        toast("Save failed: " + e.getMessage());
+                    });
                 }
             }).start();
+        }
+    }
+
+    private static String nativeVersion() {
+        try {
+            return NativeBridge.nativeVersion();
+        } catch (Throwable t) {
+            return "unavailable";
         }
     }
 
