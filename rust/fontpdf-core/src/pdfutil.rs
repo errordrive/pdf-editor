@@ -130,6 +130,19 @@ pub struct FontInternal {
     pub default_width: f32,
     pub first_char: Option<u32>,
     pub last_char: Option<u32>,
+    // --- v2.1 detection data ---
+    pub encoding_name: String,
+    pub embedded_kind: String,
+    pub has_to_unicode: bool,
+    pub flags: i64,
+    pub italic_angle: f32,
+    pub ascent: f32,
+    pub descent: f32,
+    pub cap_height: f32,
+    pub x_height: f32,
+    pub stem_v: f32,
+    pub bbox: [f32; 4],
+    pub charset_chars: Vec<char>,
 }
 
 impl FontInternal {
@@ -208,6 +221,93 @@ impl FontInternal {
             return None;
         }
         Some(out)
+    }
+
+    /// Unicode characters this font can render, best effort:
+    /// ToUnicode values + Differences + CharSet + (full simple fonts)
+    /// the WinAnsi repertoire.
+    pub fn coverage_chars(&self) -> Vec<char> {
+        let mut set: Vec<char> = Vec::new();
+        let mut push = |c: char, set: &mut Vec<char>| {
+            if !c.is_control() && !set.contains(&c) {
+                set.push(c);
+            }
+        };
+        for v in self.to_unicode.values() {
+            for c in v.chars() {
+                push(c, &mut set);
+            }
+        }
+        for c in self.differences.values() {
+            push(*c, &mut set);
+        }
+        for c in &self.charset_chars {
+            push(*c, &mut set);
+        }
+        if self.code_len == 1 && !self.subset {
+            for b in 0x20u8..=0xFF {
+                if let Some(c) = encoding::winansi_decode_byte(b) {
+                    push(c, &mut set);
+                }
+            }
+        }
+        set.sort();
+        set
+    }
+
+    pub fn glyph_count(&self) -> usize {
+        let coverage = self.coverage_chars().len();
+        coverage.max(self.widths.len())
+    }
+
+    /// Metric profile for fingerprint identification.
+    pub fn metric_profile(&self) -> crate::detect::MetricProfile {
+        let mut probe: HashMap<char, f32> = HashMap::new();
+        // char -> code (reverse ToUnicode / Differences / WinAnsi)
+        let mut char_code: HashMap<char, u32> = HashMap::new();
+        for (code, v) in &self.to_unicode {
+            let mut it = v.chars();
+            if let (Some(c), None) = (it.next(), it.next()) {
+                char_code.entry(c).or_insert(*code);
+            }
+        }
+        for (code, c) in &self.differences {
+            char_code.entry(*c).or_insert(*code);
+        }
+        for c in [' ', 'i', 'm', 'W', 'H', '0', 'a', 'e'] {
+            let width = char_code.get(&c)
+                .and_then(|code| self.widths.get(code).cloned())
+                .or_else(|| {
+                    if self.code_len == 1 {
+                        encoding::winansi_encode_char(c)
+                            .and_then(|b| self.widths.get(&(b as u32)).cloned())
+                    } else {
+                        None
+                    }
+                });
+            if let Some(w) = width {
+                if w > 0.0 {
+                    probe.insert(c, w);
+                }
+            }
+        }
+        let avg_width = if self.widths.is_empty() {
+            0.0
+        } else {
+            let vals: Vec<f32> = self.widths.values().cloned()
+                .filter(|w| *w > 0.0 && *w < 3000.0).collect();
+            if vals.is_empty() { 0.0 } else { vals.iter().sum::<f32>() / vals.len() as f32 }
+        };
+        crate::detect::MetricProfile {
+            avg_width,
+            probe,
+            cap_height: self.cap_height,
+            x_height: self.x_height,
+            stem_v: self.stem_v,
+            italic_angle: self.italic_angle,
+            serif: self.flags & 2 != 0,
+            bbox_height: (self.bbox[3] - self.bbox[1]).abs(),
+        }
     }
 
     pub fn width_of_code(&self, code: u32) -> f32 {
@@ -405,6 +505,109 @@ fn load_differences(doc: &Document, font_dict: &Dictionary, font: &mut FontInter
     }
 }
 
+fn font_descriptor_dict(doc: &Document, font_dict: &Dictionary) -> Option<Dictionary> {
+    if let Some(fd) = dict_get(doc, font_dict, b"FontDescriptor").and_then(|o| as_dict(doc, o)) {
+        return Some(fd.clone());
+    }
+    if let Some(Object::Array(desc)) = dict_get(doc, font_dict, b"DescendantFonts") {
+        for d in desc {
+            if let Some(dd) = as_dict(doc, d) {
+                if let Some(fd) = dict_get(doc, dd, b"FontDescriptor")
+                    .and_then(|o| as_dict(doc, o))
+                {
+                    return Some(fd.clone());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn load_descriptor(doc: &Document, font_dict: &Dictionary, font: &mut FontInternal) {
+    let fd = match font_descriptor_dict(doc, font_dict) {
+        Some(d) => d,
+        None => {
+            font.embedded_kind = "Not embedded".into();
+            return;
+        }
+    };
+    let getf = |key: &[u8]| dict_get(doc, &fd, key).and_then(num).unwrap_or(0.0);
+    font.flags = dict_get(doc, &fd, b"Flags").and_then(num).unwrap_or(0.0) as i64;
+    font.italic_angle = getf(b"ItalicAngle");
+    font.ascent = getf(b"Ascent");
+    font.descent = getf(b"Descent");
+    font.cap_height = getf(b"CapHeight");
+    font.x_height = getf(b"XHeight");
+    font.stem_v = getf(b"StemV");
+    if let Some(Object::Array(arr)) = dict_get(doc, &fd, b"FontBBox") {
+        let v: Vec<f32> = arr.iter().filter_map(|o| resolve(doc, o).and_then(num)).collect();
+        if v.len() == 4 {
+            font.bbox = [v[0], v[1], v[2], v[3]];
+        }
+    }
+    font.embedded_kind = if fd.has(b"FontFile2") {
+        "TrueType (embedded)".into()
+    } else if fd.has(b"FontFile3") {
+        let sub = dict_get(doc, &fd, b"FontFile3")
+            .and_then(|o| as_dict(doc, o))
+            .and_then(|d| dict_get(doc, d, b"Subtype"))
+            .and_then(name_of)
+            .unwrap_or_default();
+        match sub.as_str() {
+            "OpenType" => "OpenType (embedded)".into(),
+            "CIDFontType0C" | "Type1C" => "CFF/Type1C (embedded)".into(),
+            _ => "FontFile3 (embedded)".into(),
+        }
+    } else if fd.has(b"FontFile") {
+        "Type1 (embedded)".into()
+    } else {
+        "Not embedded".into()
+    };
+    // CharSet: "/A/B/C ..." glyph names in the descriptor.
+    if let Some(Object::String(bytes, _)) = dict_get(doc, &fd, b"CharSet") {
+        let text = String::from_utf8_lossy(bytes);
+        for name in text.split('/') {
+            let name = name.trim();
+            if !name.is_empty() {
+                if let Some(c) = encoding::glyph_name_unicode(name) {
+                    if !font.charset_chars.contains(&c) {
+                        font.charset_chars.push(c);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn load_encoding_name(doc: &Document, font_dict: &Dictionary, font: &mut FontInternal) {
+    font.has_to_unicode = font_dict.has(b"ToUnicode");
+    match dict_get(doc, font_dict, b"Encoding") {
+        Some(Object::Name(n)) => {
+            font.encoding_name = String::from_utf8_lossy(n).into_owned();
+        }
+        Some(o) => {
+            if let Some(enc) = as_dict(doc, o) {
+                if enc.has(b"Differences") {
+                    font.encoding_name = "Differences".into();
+                } else if let Some(base) = dict_get(doc, enc, b"BaseEncoding")
+                    .and_then(name_of)
+                {
+                    font.encoding_name = base;
+                } else {
+                    font.encoding_name = "Custom".into();
+                }
+            }
+        }
+        None => {
+            font.encoding_name = if font.code_len == 2 {
+                "Identity-H (CID)".into()
+            } else {
+                "StandardEncoding".into()
+            };
+        }
+    }
+}
+
 pub fn load_font(doc: &Document, resource_name: &str, font_obj: &Object) -> Option<FontInternal> {
     let dict = as_dict(doc, font_obj)?;
     let base_font = dict_get(doc, dict, b"BaseFont")
@@ -427,6 +630,18 @@ pub fn load_font(doc: &Document, resource_name: &str, font_obj: &Object) -> Opti
         default_width: 1000.0,
         first_char: None,
         last_char: None,
+        encoding_name: String::new(),
+        embedded_kind: String::new(),
+        has_to_unicode: false,
+        flags: 0,
+        italic_angle: 0.0,
+        ascent: 0.0,
+        descent: 0.0,
+        cap_height: 0.0,
+        x_height: 0.0,
+        stem_v: 0.0,
+        bbox: [0.0; 4],
+        charset_chars: Vec::new(),
     };
     if let Some(tu) = dict_get(doc, dict, b"ToUnicode") {
         if let Object::Stream(stream) = tu {
@@ -437,6 +652,8 @@ pub fn load_font(doc: &Document, resource_name: &str, font_obj: &Object) -> Opti
     }
     load_widths(doc, dict, &mut font);
     load_differences(doc, dict, &mut font);
+    load_descriptor(doc, dict, &mut font);
+    load_encoding_name(doc, dict, &mut font);
     Some(font)
 }
 
