@@ -129,7 +129,7 @@ pub fn embed_ttf(doc: &mut Document, path: &PathBuf, cover_chars: &[char])
     let mut ff_dict = Dictionary::new();
     ff_dict.set("Length1", Object::Integer(data.len() as i64));
     let mut ff_stream = Stream::new(ff_dict, data);
-    let _ = ff_stream.compress();
+    crate::pdfutil::compress_if_large(&mut ff_stream);
     let ff_id = doc.add_object(Object::Stream(ff_stream));
 
     // FontDescriptor
@@ -178,7 +178,7 @@ pub fn embed_ttf(doc: &mut Document, path: &PathBuf, cover_chars: &[char])
     let pairs: Vec<(u16, char)> = glyphs.iter().map(|(c, g)| (*g, *c)).collect();
     let tu_data = encoding::build_tounicode(&pairs);
     let mut tu_stream = Stream::new(Dictionary::new(), tu_data);
-    let _ = tu_stream.compress();
+    crate::pdfutil::compress_if_large(&mut tu_stream);
     let tu_id = doc.add_object(Object::Stream(tu_stream));
 
     // Type0 wrapper.
