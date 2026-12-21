@@ -193,9 +193,7 @@ pub fn page_content_ids(doc: &Document, page_id: ObjectId) -> Vec<Option<ObjectI
 fn collect_streams(doc: &Document, obj: &Object, out: &mut Vec<Vec<u8>>) {
     match resolve(doc, obj) {
         Some(Object::Stream(stream)) => {
-            if let Ok(data) = stream.decompressed_content() {
-                out.push(data);
-            }
+            out.push(stream_bytes(stream));
         }
         Some(Object::Array(arr)) => {
             for item in arr {
@@ -387,7 +385,7 @@ fn interpret(
                                 } else {
                                     form_fonts
                                 };
-                                if let Ok(data) = stream.decompressed_content() {
+                                let data = stream_bytes(stream); if !data.is_empty() {
                                     let form_key = match xobj {
                                         Object::Reference(id) =>
                                             format!("form:{}:{}", id.0, id.1),
