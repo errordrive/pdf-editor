@@ -38,6 +38,19 @@ pub struct Block {
     /// Original Tz horizontal scaling (percent).
     pub orig_tz: f32,
     pub in_form: bool,
+    // --- v2.1 detection ---
+    pub script: String,
+    pub secondary_script: String,
+    pub script_percent: f32,
+    pub language: String,
+    pub language_native: String,
+    pub language_confidence: String,
+    pub font_exact_name: String,
+    pub font_confidence_kind: String,
+    pub legacy_label: String,
+    /// Characters this font can render (coverage), for live edit warnings.
+    pub coverage_chars: String,
+    pub glyph_count: usize,
 }
 
 #[derive(Serialize, Clone, Debug)]
@@ -56,6 +69,36 @@ pub struct FontOut {
     pub embedded: bool,
     pub subset: bool,
     pub pages: usize,
+    // --- v2.1 exact font detection report ---
+    pub exact_name: String,
+    pub family: String,
+    pub style: String,
+    pub weight: u32,
+    pub category: String,
+    pub scripts: Vec<String>,
+    pub languages: Vec<String>,
+    /// exact-name | alias | fingerprint | unknown
+    pub confidence_kind: String,
+    pub confidence_percent: u32,
+    pub legacy_label: String,
+    pub encoding: String,
+    pub embedded_kind: String,
+    pub to_unicode: bool,
+    pub glyph_count: usize,
+    pub coverage_scripts: Vec<String>,
+    pub coverage_sample: String,
+    pub used_on_pages: Vec<usize>,
+    pub metrics: String,
+}
+
+#[derive(Serialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct LangShare {
+    pub language: String,
+    pub native_name: String,
+    pub script: String,
+    pub percent: f32,
+    pub blocks: usize,
 }
 
 #[derive(Serialize, Debug)]
@@ -67,11 +110,12 @@ pub struct ExtractOut {
     pub encrypted: bool,
     pub pages: Vec<PageOut>,
     pub fonts: Vec<FontOut>,
+    pub languages: Vec<LangShare>,
 }
 
 impl ExtractOut {
     pub fn err(msg: impl Into<String>) -> Self {
-        ExtractOut { ok: false, error: Some(msg.into()), encrypted: false, pages: vec![], fonts: vec![] }
+        ExtractOut { ok: false, error: Some(msg.into()), encrypted: false, pages: vec![], fonts: vec![], languages: vec![] }
     }
 }
 
@@ -164,6 +208,9 @@ pub struct EditIn {
     pub orig_tz: f32,
     #[serde(default)]
     pub orig_color: i64,
+    /// Detected script of the new text (Java hint; Rust re-detects anyway).
+    #[serde(default)]
+    pub script: String,
 }
 
 fn default_tz() -> f32 { 100.0 }
