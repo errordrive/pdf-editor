@@ -9,6 +9,7 @@ import android.graphics.Paint;
 import android.graphics.Path;
 import android.graphics.RectF;
 import android.view.animation.DecelerateInterpolator;
+import android.view.animation.OvershootInterpolator;
 import android.widget.OverScroller;
 import android.graphics.Typeface;
 import android.view.GestureDetector;
@@ -20,17 +21,25 @@ import java.util.ArrayList;
 import java.util.List;
 
 /**
- * Premium editor canvas: page floats with soft shadow + rounded corners
- * on a dotted neutral backdrop. Pinch zoom/pan transform the cached
- * bitmap (no re-render during gestures), fling inertia, animated
- * double-tap zoom. Edit preview draws an accent outline + replacement
- * text only — never a background box (final edit is in-place in Rust).
+ * iOS-style editor canvas: page floats with soft shadow + rounded
+ * corners on a grouped-background backdrop. Pinch zoom/pan transform
+ * the cached bitmap (no re-render during gestures), fling inertia,
+ * rubber-band edges, animated double-tap zoom, page swipe at fit zoom.
+ *
+ * WYSIWYG preview: the bitmap always comes from the real edited PDF
+ * (Rust apply -> PdfRenderer), so edited text is never drawn over the
+ * original glyphs. This view only draws outlines/chips — never text.
  */
 public final class PageView extends View {
 
     public interface TapListener {
         /** Tap in PDF points (x from left, yFromTop from page top). */
         void onTap(float pdfX, float pdfYFromTop);
+    }
+
+    public interface PageSwipeListener {
+        /** dir: +1 next page, -1 previous page (fit-zoom horizontal fling). */
+        void onPageSwipe(int dir);
     }
 
     private Bitmap bitmap;
@@ -41,6 +50,13 @@ public final class PageView extends View {
     private PdfEngine.TextBlock selected;
     private boolean showBlocks = true;
     private TapListener tapListener;
+    private PageSwipeListener swipeListener;
+    private boolean darkTheme = true;
+    // Crossfade state for WYSIWYG preview swaps (no flicker/jump).
+    private Bitmap fadeFromBitmap;
+    private float fadeAlpha = 1f;
+    private ValueAnimator fadeAnimator;
+    private float selectionPulse = 1f;
 
     private float zoom = 1f;
     private float panX = 0f;
@@ -59,7 +75,7 @@ public final class PageView extends View {
 
     public PageView(Context ctx) {
         super(ctx);
-        setBackgroundColor(0xFF0E1118);
+        setBackgroundColor(0xFF1C1C1E);
         setLayerType(LAYER_TYPE_HARDWARE, null);
         scroller = new OverScroller(ctx);
         gesture = new GestureDetector(ctx, new GestureDetector.SimpleOnGestureListener() {
@@ -78,14 +94,23 @@ public final class PageView extends View {
                 if (scaling || zoom <= 1.01f) return false;
                 panX -= dx;
                 panY -= dy;
-                clampPan();
+                rubberBand();
                 invalidate();
                 return true;
             }
 
             @Override public boolean onFling(MotionEvent e1, MotionEvent e2,
                                              float velocityX, float velocityY) {
-                if (zoom <= 1.01f) return false;
+                if (zoom <= 1.01f) {
+                    // iOS-style page swipe with velocity at fit zoom.
+                    if (swipeListener != null
+                            && Math.abs(velocityX) > 700
+                            && Math.abs(velocityX) > Math.abs(velocityY) * 1.6f) {
+                        swipeListener.onPageSwipe(velocityX < 0 ? 1 : -1);
+                        return true;
+                    }
+                    return false;
+                }
                 float s = scale();
                 int minX = (int) Math.min(0, getWidth() - pageW * s);
                 int minY = (int) Math.min(0, getHeight() - pageH * s);
@@ -136,6 +161,13 @@ public final class PageView extends View {
     }
 
     public void setTapListener(TapListener l) { tapListener = l; }
+    public void setPageSwipeListener(PageSwipeListener l) { swipeListener = l; }
+
+    public void setDarkTheme(boolean dark) {
+        darkTheme = dark;
+        setBackgroundColor(dark ? 0xFF1C1C1E : 0xFFF2F2F7);
+        invalidate();
+    }
 
     public void setPage(Bitmap bmp, float wPts, float hPts,
                         List<PdfEngine.TextBlock> pageBlocks,
@@ -157,6 +189,43 @@ public final class PageView extends View {
 
     public void setSelected(PdfEngine.TextBlock b) {
         selected = b;
+        if (b != null) {
+            // Springy selection scale-in (iOS feel).
+            selectionPulse = 0.92f;
+            ValueAnimator pulse = ValueAnimator.ofFloat(0.92f, 1f);
+            pulse.setDuration(260);
+            pulse.setInterpolator(new OvershootInterpolator(1.4f));
+            pulse.addUpdateListener(a -> {
+                selectionPulse = (float) a.getAnimatedValue();
+                invalidate();
+            });
+            pulse.start();
+            performHapticFeedback(android.view.HapticFeedbackConstants.KEYBOARD_TAP);
+        }
+        invalidate();
+    }
+
+    /**
+     * Swap in a freshly rendered page bitmap (WYSIWYG preview after an
+     * edit) keeping zoom/pan exactly where they were, crossfading over
+     * ~120ms so there is no jump or flicker.
+     */
+    public void swapBitmap(Bitmap bmp, List<PdfEngine.Edit> pageEdits) {
+        if (bmp == null) return;
+        fadeFromBitmap = bitmap;
+        bitmap = bmp;
+        edits = pageEdits != null ? pageEdits : new ArrayList<PdfEngine.Edit>();
+        if (fadeAnimator != null) fadeAnimator.cancel();
+        fadeAlpha = 0f;
+        fadeAnimator = ValueAnimator.ofFloat(0f, 1f);
+        fadeAnimator.setDuration(120);
+        fadeAnimator.setInterpolator(new DecelerateInterpolator());
+        fadeAnimator.addUpdateListener(a -> {
+            fadeAlpha = (float) a.getAnimatedValue();
+            if (fadeAlpha >= 1f) fadeFromBitmap = null;
+            invalidate();
+        });
+        fadeAnimator.start();
         invalidate();
     }
 
@@ -215,6 +284,42 @@ public final class PageView extends View {
         else panY = Math.max(getHeight() - contentH, Math.min(0f, panY));
     }
 
+    /** Damped overscroll past edges; springs back on finger up. */
+    private void rubberBand() {
+        float s = scale();
+        float contentW = pageW * s;
+        float contentH = pageH * s;
+        float maxOver = 90f * getResources().getDisplayMetrics().density;
+        if (contentW <= getWidth()) {
+            panX = (getWidth() - contentW) / 2f;
+        } else {
+            float min = getWidth() - contentW;
+            if (panX > 0) panX = Math.min(maxOver, panX * 0.45f);
+            else if (panX < min) panX = min - Math.min(maxOver, (min - panX) * 0.45f);
+        }
+        if (contentH <= getHeight()) {
+            panY = Math.max(0f, (getHeight() - contentH) / 2f);
+        } else {
+            float min = getHeight() - contentH;
+            if (panY > 0) panY = Math.min(maxOver, panY * 0.45f);
+            else if (panY < min) panY = min - Math.min(maxOver, (min - panY) * 0.45f);
+        }
+    }
+
+    private void springBackToBounds() {
+        float s = scale();
+        float targetX = panX, targetY = panY;
+        float contentW = pageW * s;
+        float contentH = pageH * s;
+        if (contentW <= getWidth()) targetX = (getWidth() - contentW) / 2f;
+        else targetX = Math.max(getWidth() - contentW, Math.min(0f, panX));
+        if (contentH <= getHeight()) targetY = Math.max(0f, (getHeight() - contentH) / 2f);
+        else targetY = Math.max(getHeight() - contentH, Math.min(0f, panY));
+        if (Math.abs(targetX - panX) > 0.5f || Math.abs(targetY - panY) > 0.5f) {
+            animateZoom(zoom, targetX, targetY);
+        }
+    }
+
     /** view px -> PDF points, y measured from page top. */
     private float[] viewToPdf(float vx, float vy) {
         float s = scale();
@@ -235,6 +340,10 @@ public final class PageView extends View {
         }
         scaler.onTouchEvent(event);
         gesture.onTouchEvent(event);
+        if (event.getActionMasked() == MotionEvent.ACTION_UP
+                || event.getActionMasked() == MotionEvent.ACTION_CANCEL) {
+            if (!scaling && zoom > 1.01f) springBackToBounds();
+        }
         return true;
     }
 
@@ -265,11 +374,20 @@ public final class PageView extends View {
         canvas.clipPath(clipPath);
         paint.setColor(Color.WHITE);
         canvas.drawRect(destRect, paint);
-        canvas.drawBitmap(bitmap, null, destRect, paint);
+        if (fadeFromBitmap != null && fadeAlpha < 1f) {
+            paint.setAlpha(255);
+            canvas.drawBitmap(fadeFromBitmap, null, destRect, paint);
+            paint.setAlpha((int) (fadeAlpha * 255));
+            canvas.drawBitmap(bitmap, null, destRect, paint);
+            paint.setAlpha(255);
+        } else {
+            canvas.drawBitmap(bitmap, null, destRect, paint);
+        }
         canvas.restore();
 
-        // Queued edits preview: outline + new text, NO background box.
-        for (PdfEngine.Edit e : edits) drawEditPreview(canvas, e, s);
+        // Queued edits: subtle outline only. The edited text itself is
+        // already in the WYSIWYG bitmap — never drawn over originals.
+        for (PdfEngine.Edit e : edits) drawEditOutline(canvas, e, s);
 
         // Tappable block highlights
         if (showBlocks) {
@@ -280,11 +398,11 @@ public final class PageView extends View {
                 tmpRect.set(b.x - 1.5f, top - 1f, b.x + b.width + 1.5f,
                         top + b.height * 1.15f + 1f);
                 paint.setStyle(Paint.Style.FILL);
-                paint.setColor(sel ? 0x26F43F5E : 0x142DD4BF);
+                paint.setColor(sel ? 0x330A84FF : 0x1A0A84FF);
                 canvas.drawRoundRect(tmpRect, 2.5f, 2.5f, paint);
                 paint.setStyle(Paint.Style.STROKE);
                 paint.setStrokeWidth((sel ? 1.7f : 0.8f) / s * fitScale());
-                paint.setColor(sel ? 0xFFF43F5E : 0x662DD4BF);
+                paint.setColor(sel ? 0xFF0A84FF : 0x660A84FF);
                 canvas.drawRoundRect(tmpRect, 2.5f, 2.5f, paint);
                 if (sel) drawSelectionChrome(canvas, b, top, s);
             }
@@ -295,7 +413,7 @@ public final class PageView extends View {
     private void drawBackdrop(Canvas canvas) {
         // Subtle dotted workspace backdrop; no allocations, cheap points.
         paint.setStyle(Paint.Style.FILL);
-        paint.setColor(0xFF1B2130);
+        paint.setColor(darkTheme ? 0xFF2C2C2E : 0xFFE3E3E8);
         float step = 30f * getResources().getDisplayMetrics().density;
         float r = 1.6f * getResources().getDisplayMetrics().density;
         for (float y = step; y < getHeight(); y += step) {
@@ -309,15 +427,19 @@ public final class PageView extends View {
         // Corner handles
         float hr = 3.2f / s * fitScale();
         paint.setStyle(Paint.Style.FILL);
-        paint.setColor(0xFFF43F5E);
+        paint.setColor(0xFF0A84FF);
         canvas.drawCircle(b.x - 1.5f, top - 1f, hr, paint);
         canvas.drawCircle(b.x + b.width + 1.5f, top - 1f, hr, paint);
         canvas.drawCircle(b.x - 1.5f, top + b.height * 1.15f + 1f, hr, paint);
         canvas.drawCircle(b.x + b.width + 1.5f, top + b.height * 1.15f + 1f, hr, paint);
-        // Font label chip above the block
-        String label = b.fontName;
+        // Font + language chip above the block (iOS blue pill)
+        String label = b.fontExactName != null && !b.fontExactName.isEmpty()
+                ? b.fontExactName : b.fontName;
         int plus = label.indexOf('+');
         if (plus == 6) label = label.substring(7);
+        if (b.languageNative != null && !b.languageNative.isEmpty()) {
+            label = b.languageNative + " · " + label;
+        }
         textPaint.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
         textPaint.setTextSize(10.5f / s * fitScale());
         float tw = textPaint.measureText(label);
@@ -326,7 +448,7 @@ public final class PageView extends View {
         float chipY = top - chipH - 5f / s * fitScale();
         if (chipY < 2f) chipY = top + b.height * 1.15f + 5f / s * fitScale();
         tmpRect.set(b.x - 1.5f, chipY, b.x - 1.5f + tw + pad * 2, chipY + chipH);
-        paint.setColor(0xFFF43F5E);
+        paint.setColor(0xFF0A84FF);
         canvas.drawRoundRect(tmpRect, chipH / 2f, chipH / 2f, paint);
         textPaint.setColor(Color.WHITE);
         canvas.drawText(label, b.x - 1.5f + pad, chipY + chipH * 0.72f, textPaint);
@@ -341,38 +463,20 @@ public final class PageView extends View {
         return false;
     }
 
-    private void drawEditPreview(Canvas canvas, PdfEngine.Edit e, float s) {
+    private void drawEditOutline(Canvas canvas, PdfEngine.Edit e, float s) {
+        // Outline only — edited glyphs come from the WYSIWYG preview
+        // bitmap. Drawing text here caused old+new overlap (fixed v2.1).
         float baselineFromTop = pageH - e.baselineY;
-        if (e.type == PdfEngine.Edit.REPLACE || e.type == PdfEngine.Edit.DELETE) {
-            // Accent outline marks the queued edit. The original glyphs
-            // stay visible in preview; on save Rust rewrites the operator
-            // in place, so no background box ever appears in the file.
-            float top = baselineFromTop - e.fontSize * 1.04f;
-            tmpRect.set(e.x - 1.5f, top, e.x + e.width + 1.5f,
-                    baselineFromTop + e.fontSize * 0.28f);
-            paint.setStyle(Paint.Style.STROKE);
-            paint.setStrokeWidth(1.2f / s * fitScale());
-            paint.setColor(e.type == PdfEngine.Edit.DELETE ? 0xFFEF4444 : 0xFFF43F5E);
-            canvas.drawRoundRect(tmpRect, 2.5f, 2.5f, paint);
-            if (e.type == PdfEngine.Edit.DELETE) {
-                canvas.drawLine(tmpRect.left, tmpRect.top, tmpRect.right, tmpRect.bottom, paint);
-                return;
-            }
-        }
-        if (e.newText == null || e.newText.isEmpty()) return;
-        textPaint.setColor(e.textColor);
-        textPaint.setTextSize(e.fontSize);
-        textPaint.setTypeface(androidTypeface(e.kind, e.bold, e.italic));
-        textPaint.setTextScaleX(1f);
-        if (e.fitWidth && e.type == PdfEngine.Edit.REPLACE && e.width > 0) {
-            float natural = textPaint.measureText(e.newText);
-            if (natural > 0) {
-                float sx = e.width / natural;
-                textPaint.setTextScaleX(Math.max(0.4f, Math.min(2.5f, sx)));
-            }
-        }
-        canvas.drawText(e.newText, e.x, baselineFromTop, textPaint);
-        textPaint.setTextScaleX(1f);
+        float top = baselineFromTop - e.fontSize * 1.04f;
+        float w = e.type == PdfEngine.Edit.ADD
+                ? Math.max(e.width, e.newText.length() * e.fontSize * 0.5f)
+                : e.width;
+        tmpRect.set(e.x - 1.5f, top, e.x + w + 1.5f,
+                baselineFromTop + e.fontSize * 0.28f);
+        paint.setStyle(Paint.Style.STROKE);
+        paint.setStrokeWidth(1.1f / s * fitScale());
+        paint.setColor(e.type == PdfEngine.Edit.DELETE ? 0xFFFF453A : 0xFF30D158);
+        canvas.drawRoundRect(tmpRect, 2.5f, 2.5f, paint);
     }
 
     static Typeface androidTypeface(int kind, boolean bold, boolean italic) {
