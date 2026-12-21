@@ -1,67 +1,107 @@
-# FontPDF Editor (Android)
+# FontPDF Editor
 
-Edit existing PDF text **while keeping the existing font**. Pure Java,
-programmatic UI, one external dependency: PdfBox-Android
-(`com.tom-roush:pdfbox-android:2.0.27.0`). Package `com.nayem.pdfeditor`,
-minSdk 26, target/compileSdk 34.
+Android PDF editor that edits existing text **while keeping the existing
+font**. Tap a line, change the text, save a new PDF — original file untouched.
 
-## How it works
+## Architecture (v2.0.0 — Rust + C++)
 
-1. Open a PDF (SAF) or tap **Sample PDF** to generate a demo file in-app.
-2. Pages render with `PdfRenderer` (fit-width, pinch zoom, pan, double-tap reset).
-3. Existing text is extracted with a `PDFTextStripper` subclass capturing each
-   run's text, font object/name, size, position and width. Runs on the same
-   line merge into tappable blocks, highlighted in Edit mode.
-4. Tap a block → bottom panel (preview stays visible) shows the detected font
-   name, class (serif/sans/mono/Bangla), bold/italic, size, and a live badge
-   for which font tier the edit will use. Change text/size/color, toggle
-   *Fit original width*, Apply / Delete / Cancel.
-5. **Save As** writes a brand-new PDF via SAF (original never overwritten);
-   **Share** sends the edited PDF through a hand-rolled content provider.
-6. Sections are separate views: **Editor / Edits / Fonts / Help**.
-   The Fonts section is a font inspector (name, type, embedded, subset, pages).
+```
+┌─────────────────────────────────────────────────────────────┐
+│ Java shell (app/src/main/java)                              │
+│ UI tabs Editor/Edits/Fonts/Help · SAF open/save ·           │
+│ PdfRenderer preview · tap-to-edit panel · badges            │
+├─────────────────────────────────────────────────────────────┤
+│ C++ (app/src/main/cpp, NDK/CMake, C++17)                    │
+│ jni_bridge.cpp  — JNI <-> Rust C ABI, safe UTF-8 conversion │
+│ color_sample.cpp — original ink/background color detection        │
+│                    analysis over the rendered page bitmap   │
+├─────────────────────────────────────────────────────────────┤
+│ Rust core (rust/fontpdf-core, lopdf + ttf-parser)           │
+│ Content-stream interpretation · text/font extraction ·      │
+│ ToUnicode/WinAnsi/Differences decoding · edit application · │
+│ system-TTF embedding · sample PDF generation                │
+└─────────────────────────────────────────────────────────────┘
+```
+
+Java has zero external dependencies. All PDF intelligence is Rust; the
+C++ layer owns the JNI boundary and all bitmap color work.
 
 ## Font-preservation tiers
 
-Every edit is badged in the UI with the tier actually used:
+Every edit shows a badge for the tier actually used (decided by Rust):
 
-1. **Exact font** — the original embedded `PDFont` object from the same
-   document is reused to draw the new text at the original position, size and
-   detected color. Glyph coverage is tested first (`font.encode` +
-   `getStringWidth` in try/catch).
-2. **Matched font** — most real-world PDFs embed *subset* fonts containing
-   only the glyphs already used, so new characters often have no glyph.
-   The app then loads the closest system font file from `/system/fonts`
-   (Roboto / Noto Serif / Droid Sans Mono / Noto Sans Bengali, bold/italic
-   variants) via `PDType0Font.load`, chosen by classifying the original
-   font name and detecting Bangla script in the text.
-3. **Standard match** — final fallback: PDF standard-14
-   Times/Helvetica/Courier with bold/italic variants (Latin only).
+1. **Exact font** — the original font resource already in the PDF is reused
+   to draw the new text at the original baseline/size/color. New text is
+   encoded through the font's reverse ToUnicode map (or WinAnsi for simple
+   fonts). This is true same-font editing.
+2. **Matched font** — the original font is a subset missing glyphs for the
+   new characters. A matching system font (`/system/fonts`: Roboto,
+   Noto Serif, Droid Sans Mono, Noto Sans Bengali, bold/italic variants,
+   chosen by classifying the original font) is embedded as
+   Type0/CIDFontType2 Identity-H with generated ToUnicode.
+3. **Standard match** — PDF standard-14 Times/Helvetica/Courier fallback.
 
-On save, the document is reloaded fresh, blocks are re-extracted to obtain
-live font objects, the original block is covered with a rectangle filled
-with the background color sampled (median of border pixels) from the
-rendered page, and the new text is drawn on the original baseline with
-optional horizontal scaling to fit the original width. Text color is
-auto-detected from the ink pixels inside the block (presets can override).
+**In-place editing, no background box:** extraction records the exact
+content-stream operator (Tj/TJ/'/") each text block came from. Applying an
+edit rewrites that operator's string in the original stream — the old
+glyphs simply never render. No cover/background rect is ever painted, so
+the background (color, photo, gradient) stays 100% untouched, exactly
+as-is. Size/color/fit-width (Tz) changes insert state ops before the
+operator and restore the original state after it. Text inside Form
+XObjects is edited inside the form stream. If a block has no recorded
+operator location, the edit is refused rather than painted over.
+Delete empties the operators. Add-text appends a fresh content stream
+(nothing to cover). CI tests prove no-cover: after an edit over a colored
+background rect, the rect operators are byte-identical, old text is gone,
+and no new rect-fill operators exist.
 
-## Honest limits (v1)
+## UI
 
-- **Scanned/image PDFs** have no extractable text: no edit blocks appear
-  (clear banner shown), but Add-text overlay still works. No OCR in v1.
-- **Password-protected PDFs** cannot be opened; remove the password first.
-- **Complex backgrounds** (photo/gradient behind text): the cover rectangle
-  may be visible. The edit panel warns when the sampled background is
-  non-uniform.
-- **Subset fonts**: exact reuse only works when every new character already
-  exists in the subset; otherwise the Matched tier is used and badged.
-- **Bangla shaping**: PDFBox does no complex-script shaping, so conjuncts
-  (juktakkhor) may render imperfectly. Save and re-open to verify.
-- Rotated pages and multi-column layouts: extraction uses display
-  coordinates; very complex layouts may merge/split blocks imperfectly.
+Premium dark editor: 24 hand-drawn vector icons (one stroke family, zero
+emoji), slim app bar with save/share icon actions, floating page canvas
+(soft shadow, rounded corners, dotted workspace), icon tool bar with page
+pill + zoom-fit, selection outline with handles + font label chip, edit
+bottom sheet with drag handle, welcome empty state, icon bottom nav with
+accent pill indicator. Smoothness: page bitmaps cached (current ±1,
+rendered off the UI thread), pinch/pan transforms the cached bitmap with
+fling inertia and animated double-tap zoom, 180–240ms decelerate
+transitions, press-scale + ripple buttons, slim progress indicator for
+native work.
+
+## Features
+
+- Open PDF (SAF or VIEW intent), fit-width preview, pinch zoom/pan,
+  double-tap zoom reset, page navigation
+- Edit mode highlights text blocks; tap a line to edit with detected
+  font name/size/bold/italic, live tier badge, size +/-, auto/preset color,
+  fit-original-width toggle, delete text
+- Add text anywhere; Edits tab (old → new, tier, remove single, undo);
+  Fonts tab (every font in the document, embedded/subset); Help tab
+- Save As new PDF, Share edited PDF
+- In-app sample PDF (generated by the Rust core) for instant testing,
+  including an embedded-font line that demonstrates Exact → Matched fallback
+
+## Honest limits
+
+- Scanned/image PDFs have no extractable text: no edit blocks (banner
+  shown), Add-text overlay still works. No OCR.
+- Password-protected PDFs cannot be opened.
+- Longer replacement text does not reflow other text (same as real PDF
+  editors); Fit-width scales it into the original width via Tz.
+- A Form XObject shared by several pages: editing its text changes every
+  instance of that form.
+- Bangla conjunct shaping is not perfect (no complex text layout);
+  check the saved file.
+- Matched-tier edits embed the full system font file, so the output PDF
+  grows. Rotated pages and text inside some Form XObjects are best-effort.
 
 ## Build
 
-GitHub Actions only (manual `workflow_dispatch`): SDK 34 via sdkmanager,
-Gradle 8.9, JDK 17, `assembleDebug`, APK published as a Release asset
-(`FontPDF-Editor-v1.0.0.apk`) because artifact storage quota is full.
+GitHub Actions only (manual `workflow_dispatch`): host `cargo test` for the
+Rust core, cargo release builds for `aarch64-linux-android` +
+`armv7-linux-androideabi` with NDK clang linkers, then Gradle/CMake links
+the Rust static lib into `libfontpdf.so` (arm64-v8a + armeabi-v7a) and
+publishes the APK as a GitHub Release asset.
+
+- Package: `com.nayem.pdfeditor`, minSdk 26, targetSdk 34
+- v1.0.0 was Java + PdfBox-Android; v2.0.0 removes PdfBox entirely.
