@@ -1,0 +1,6 @@
+dist/
+rust/fontpdf-core/target/
+app/src/main/cpp/rust-libs/
+app/build/
+.gradle/
+*.apk
