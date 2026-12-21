@@ -77,6 +77,7 @@ struct Run {
     raw_font_size: f32,
     orig_tz: f32,
     in_form: bool,
+    font_base: String,
 }
 
 /// Interpreter state carried across a page's content streams (they are
@@ -109,7 +110,8 @@ pub fn extract_from_doc(doc: &Document) -> ExtractOut {
     let encrypted = doc.is_encrypted();
     let pages = page_ids(doc);
     let mut pages_out = Vec::new();
-    let mut font_pages: HashMap<String, FontOut> = HashMap::new();
+    // base_font|subtype -> (font, pages used, sample text)
+    let mut font_map: HashMap<String, (FontInternal, Vec<usize>, String)> = HashMap::new();
     let mut next_id = 0usize;
 
     for (page_idx, page_id) in pages.iter().enumerate() {
@@ -117,14 +119,12 @@ pub fn extract_from_doc(doc: &Document) -> ExtractOut {
         let resources = page_resources(doc, *page_id).unwrap_or_default();
         let fonts = resource_fonts(doc, &resources);
         for f in fonts.values() {
-            let entry = font_pages.entry(f.base_font.clone()).or_insert(FontOut {
-                name: f.base_font.clone(),
-                subtype: f.subtype.clone(),
-                embedded: f.embedded,
-                subset: f.subset,
-                pages: 0,
-            });
-            entry.pages += 1;
+            let key = format!("{}|{}", f.base_font, f.subtype);
+            let entry = font_map.entry(key)
+                .or_insert_with(|| (f.clone(), Vec::new(), String::new()));
+            if !entry.1.contains(&page_idx) {
+                entry.1.push(page_idx);
+            }
         }
         let mut runs = Vec::new();
         let mut state = InterpState::new(Matrix::identity());
@@ -136,6 +136,77 @@ pub fn extract_from_doc(doc: &Document) -> ExtractOut {
         pages_out.push(PageOut { width: w, height: h, blocks });
     }
 
+    // Sample text per font (for language/script inference) + language summary.
+    let mut lang_chars: HashMap<String, (String, String, usize, usize)> = HashMap::new();
+    for page in &pages_out {
+        for b in &page.blocks {
+            for (key, entry) in font_map.iter_mut() {
+                if key.starts_with(&format!("{}|", b.font_name)) && entry.2.len() < 2000 {
+                    entry.2.push_str(&b.text);
+                    entry.2.push(' ');
+                }
+            }
+            let chars = b.text.chars().filter(|c| c.is_alphabetic()).count();
+            let e = lang_chars.entry(b.language.clone()).or_insert_with(|| {
+                (b.language_native.clone(), b.script.clone(), 0, 0)
+            });
+            e.2 += chars;
+            e.3 += 1;
+        }
+    }
+    let total_chars: usize = lang_chars.values().map(|v| v.2).sum();
+    let mut languages: Vec<LangShare> = lang_chars.into_iter().map(|(language, v)| {
+        LangShare {
+            language,
+            native_name: v.0,
+            script: v.1,
+            percent: if total_chars > 0 {
+                v.2 as f32 * 100.0 / total_chars as f32
+            } else { 0.0 },
+            blocks: v.3,
+        }
+    }).collect();
+    languages.sort_by(|a, b| b.percent.partial_cmp(&a.percent)
+        .unwrap_or(std::cmp::Ordering::Equal));
+
+    let fonts_out: Vec<FontOut> = font_map.into_values().map(|(f, used, sample)| {
+        let metrics = f.metric_profile();
+        let identity = crate::detect::identify_font(&f.base_font, Some(&metrics), &sample);
+        let coverage = f.coverage_chars();
+        let coverage_sample: String = coverage.iter()
+            .filter(|c| !c.is_whitespace())
+            .take(48)
+            .collect();
+        FontOut {
+            name: f.base_font.clone(),
+            subtype: f.subtype.clone(),
+            embedded: f.embedded,
+            subset: f.subset,
+            pages: used.len(),
+            exact_name: identity.exact_name,
+            family: identity.family,
+            style: identity.style,
+            weight: identity.weight,
+            category: identity.category,
+            scripts: identity.scripts,
+            languages: identity.languages,
+            confidence_kind: identity.confidence_kind,
+            confidence_percent: identity.confidence_percent,
+            legacy_label: identity.legacy_label,
+            encoding: f.encoding_name.clone(),
+            embedded_kind: f.embedded_kind.clone(),
+            to_unicode: f.has_to_unicode,
+            glyph_count: f.glyph_count(),
+            coverage_scripts: crate::detect::coverage_scripts(&coverage),
+            coverage_sample,
+            used_on_pages: used.iter().map(|p| p + 1).collect(),
+            metrics: format!(
+                "Flags {} · Ascent {:.0} · Descent {:.0} · CapHeight {:.0} · XHeight {:.0} · StemV {:.0} · ItalicAngle {:.1} · BBox [{:.0} {:.0} {:.0} {:.0}]",
+                f.flags, f.ascent, f.descent, f.cap_height, f.x_height,
+                f.stem_v, f.italic_angle, f.bbox[0], f.bbox[1], f.bbox[2], f.bbox[3]),
+        }
+    }).collect();
+
     let total_blocks: usize = pages_out.iter().map(|p| p.blocks.len()).sum();
     if encrypted && total_blocks == 0 {
         return ExtractOut {
@@ -143,7 +214,8 @@ pub fn extract_from_doc(doc: &Document) -> ExtractOut {
             error: Some("This PDF is password-protected. Remove the password first, then open it here.".into()),
             encrypted: true,
             pages: pages_out,
-            fonts: font_pages.into_values().collect(),
+            fonts: fonts_out,
+            languages,
         };
     }
     ExtractOut {
@@ -151,7 +223,8 @@ pub fn extract_from_doc(doc: &Document) -> ExtractOut {
         error: None,
         encrypted,
         pages: pages_out,
-        fonts: font_pages.into_values().collect(),
+        fonts: fonts_out,
+        languages,
     }
 }
 
@@ -483,6 +556,7 @@ fn show_text(
             raw_font_size: ts.font_size,
             orig_tz: ts.h_scale,
             in_form,
+            font_base: font.base_font.clone(),
         });
     }
     // Advance text matrix.
@@ -526,7 +600,7 @@ fn merge_runs(
             }
         } else {
             let font = fonts.get(&r.resource_name);
-            let font_name = font.map(|f| f.base_font.clone()).unwrap_or_else(|| "Unknown".into());
+            let font_name = font.map(|f| f.base_font.clone()).unwrap_or_else(|| r.font_base.clone());
             let block = Block {
                 id: *next_id,
                 page,
@@ -548,6 +622,17 @@ fn merge_runs(
                 orig_tz: r.orig_tz,
                 in_form: r.in_form,
                 font_name,
+                script: String::new(),
+                secondary_script: String::new(),
+                script_percent: 0.0,
+                language: String::new(),
+                language_native: String::new(),
+                language_confidence: String::new(),
+                font_exact_name: String::new(),
+                font_confidence_kind: String::new(),
+                legacy_label: String::new(),
+                coverage_chars: String::new(),
+                glyph_count: 0,
             };
             *next_id += 1;
             blocks.push(block);
@@ -557,5 +642,43 @@ fn merge_runs(
         b.text = b.text.trim().to_string();
     }
     blocks.retain(|b| !b.text.is_empty());
+    // --- v2.1 detection pass: script + language + exact font per block ---
+    for b in &mut blocks {
+        let font = fonts.get(&b.resource_name);
+        let metrics = font.map(|f| f.metric_profile());
+        let identity = crate::detect::identify_font(
+            &b.font_name, metrics.as_ref(), &b.text);
+        let analysis = crate::detect::analyze_text(&b.text);
+        b.script = analysis.script;
+        b.secondary_script = analysis.secondary_script;
+        b.script_percent = analysis.script_percent;
+        b.language = analysis.language;
+        b.language_native = analysis.native_name;
+        b.language_confidence = analysis.language_confidence.to_string();
+        // Legacy-encoded text looks like Latin; report the real language.
+        if !identity.legacy_label.is_empty()
+            && (b.script == "Latin" || b.script == "Common")
+        {
+            if let Some((script, label)) = crate::detect::legacy_info(&b.font_name) {
+                b.script = script.to_string();
+                b.language = label.to_string();
+                b.language_native = crate::detect::native_name(
+                    match script {
+                        "Bengali" => "Bengali",
+                        "Devanagari" => "Hindi",
+                        "Tamil" => "Tamil",
+                        _ => "English",
+                    }).to_string();
+                b.language_confidence = "medium".into();
+            }
+        }
+        b.font_exact_name = identity.exact_name;
+        b.font_confidence_kind = identity.confidence_kind;
+        b.legacy_label = identity.legacy_label;
+        if let Some(f) = font {
+            b.coverage_chars = f.coverage_chars().iter().take(3000).collect();
+            b.glyph_count = f.glyph_count();
+        }
+    }
     blocks
 }
