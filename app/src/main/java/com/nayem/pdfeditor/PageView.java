@@ -1,11 +1,15 @@
 package com.nayem.pdfeditor;
 
+import android.animation.ValueAnimator;
 import android.content.Context;
 import android.graphics.Bitmap;
 import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.Paint;
+import android.graphics.Path;
 import android.graphics.RectF;
+import android.view.animation.DecelerateInterpolator;
+import android.widget.OverScroller;
 import android.graphics.Typeface;
 import android.view.GestureDetector;
 import android.view.MotionEvent;
@@ -16,9 +20,11 @@ import java.util.ArrayList;
 import java.util.List;
 
 /**
- * Renders one PDF page bitmap fit-width, with pinch zoom + pan,
- * tappable text-block highlights, and a live preview of queued edits
- * (cover rect + replacement text drawn in a matched Android typeface).
+ * Premium editor canvas: page floats with soft shadow + rounded corners
+ * on a dotted neutral backdrop. Pinch zoom/pan transform the cached
+ * bitmap (no re-render during gestures), fling inertia, animated
+ * double-tap zoom. Edit preview draws an accent outline + replacement
+ * text only — never a background box (final edit is in-place in Rust).
  */
 public final class PageView extends View {
 
@@ -42,13 +48,20 @@ public final class PageView extends View {
 
     private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint textPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final RectF destRect = new RectF();
+    private final RectF tmpRect = new RectF();
+    private final Path clipPath = new Path();
+    private OverScroller scroller;
+    private ValueAnimator zoomAnimator;
     private final GestureDetector gesture;
     private final ScaleGestureDetector scaler;
     private boolean scaling;
 
     public PageView(Context ctx) {
         super(ctx);
-        setBackgroundColor(0xFF14181F);
+        setBackgroundColor(0xFF0E1118);
+        setLayerType(LAYER_TYPE_HARDWARE, null);
+        scroller = new OverScroller(ctx);
         gesture = new GestureDetector(ctx, new GestureDetector.SimpleOnGestureListener() {
             @Override public boolean onDown(MotionEvent e) { return true; }
 
@@ -70,19 +83,31 @@ public final class PageView extends View {
                 return true;
             }
 
+            @Override public boolean onFling(MotionEvent e1, MotionEvent e2,
+                                             float velocityX, float velocityY) {
+                if (zoom <= 1.01f) return false;
+                float s = scale();
+                int minX = (int) Math.min(0, getWidth() - pageW * s);
+                int minY = (int) Math.min(0, getHeight() - pageH * s);
+                scroller.fling((int) panX, (int) panY,
+                        (int) velocityX, (int) velocityY,
+                        minX, 0, minY, 0);
+                postInvalidateOnAnimation();
+                return true;
+            }
+
             @Override public boolean onDoubleTap(MotionEvent e) {
-                if (zoom > 1.01f) {
-                    zoom = 1f; panX = 0f; panY = 0f;
+                float targetZoom = zoom > 1.01f ? 1f : 2.2f;
+                float[] p = viewToPdf(e.getX(), e.getY());
+                float targetPanX, targetPanY;
+                if (targetZoom == 1f) {
+                    targetPanX = 0f; targetPanY = 0f;
                 } else {
-                    zoom = 2.2f;
-                    // Keep the tapped point roughly centered.
-                    float s = fitScale() * zoom;
-                    float[] p = viewToPdf(e.getX(), e.getY());
-                    panX = getWidth() / 2f - p[0] * s;
-                    panY = getHeight() / 2f - p[1] * s;
-                    clampPan();
+                    float s = fitScale() * targetZoom;
+                    targetPanX = getWidth() / 2f - p[0] * s;
+                    targetPanY = getHeight() / 2f - p[1] * s;
                 }
-                invalidate();
+                animateZoom(targetZoom, targetPanX, targetPanY);
                 return true;
             }
         });
@@ -142,6 +167,37 @@ public final class PageView extends View {
 
     public Bitmap bitmap() { return bitmap; }
 
+    public void zoomFit() {
+        animateZoom(1f, 0f, 0f);
+    }
+
+    private void animateZoom(float targetZoom, float targetPanX, float targetPanY) {
+        if (zoomAnimator != null) zoomAnimator.cancel();
+        final float startZoom = zoom, startX = panX, startY = panY;
+        zoomAnimator = ValueAnimator.ofFloat(0f, 1f);
+        zoomAnimator.setDuration(240);
+        zoomAnimator.setInterpolator(new DecelerateInterpolator());
+        zoomAnimator.addUpdateListener(a -> {
+            float t = (float) a.getAnimatedValue();
+            zoom = startZoom + (targetZoom - startZoom) * t;
+            panX = startX + (targetPanX - startX) * t;
+            panY = startY + (targetPanY - startY) * t;
+            clampPan();
+            invalidate();
+        });
+        zoomAnimator.start();
+    }
+
+    @Override
+    public void computeScroll() {
+        if (scroller.computeScrollOffset()) {
+            panX = scroller.getCurrX();
+            panY = scroller.getCurrY();
+            clampPan();
+            postInvalidateOnAnimation();
+        }
+    }
+
     private float fitScale() {
         if (getWidth() == 0) return 1f;
         return getWidth() / pageW;
@@ -173,6 +229,10 @@ public final class PageView extends View {
 
     @Override
     public boolean onTouchEvent(MotionEvent event) {
+        if (event.getActionMasked() == MotionEvent.ACTION_DOWN) {
+            scroller.forceFinished(true);
+            if (zoomAnimator != null) zoomAnimator.cancel();
+        }
         scaler.onTouchEvent(event);
         gesture.onTouchEvent(event);
         return true;
@@ -181,30 +241,35 @@ public final class PageView extends View {
     @Override
     protected void onDraw(Canvas canvas) {
         super.onDraw(canvas);
-        if (bitmap == null) {
-            paint.setColor(0xFF9AA3B2);
-            paint.setTextSize(42f);
-            paint.setTextAlign(Paint.Align.CENTER);
-            canvas.drawText("Open a PDF or create the sample", getWidth() / 2f,
-                    getHeight() / 2f, paint);
-            paint.setTextAlign(Paint.Align.LEFT);
-            return;
-        }
+        drawBackdrop(canvas);
+        if (bitmap == null) return;
         float s = scale();
         canvas.save();
         canvas.translate(panX, panY);
         canvas.scale(s, s);
 
-        // Page shadow + bitmap (bitmap px -> points via dest rect)
+        // Soft shadow + rounded page
+        float radius = 6f / Math.max(0.2f, s) * fitScale();
         paint.setStyle(Paint.Style.FILL);
-        paint.setColor(0xFF000000);
-        canvas.drawRect(2, 3, pageW + 2, pageH + 3, paint);
-        RectF dest = new RectF(0, 0, pageW, pageH);
-        paint.setColor(Color.WHITE);
-        canvas.drawBitmap(bitmap, null, dest, paint);
+        paint.setColor(0x66000000);
+        tmpRect.set(1.5f, 3f, pageW + 1.5f, pageH + 3f);
+        canvas.drawRoundRect(tmpRect, radius, radius, paint);
+        paint.setColor(0x33000000);
+        tmpRect.set(0.7f, 1.4f, pageW + 0.7f, pageH + 1.4f);
+        canvas.drawRoundRect(tmpRect, radius, radius, paint);
 
-        // Queued edits preview: cover + new text
-        for (PdfEngine.Edit e : edits) drawEditPreview(canvas, e);
+        destRect.set(0, 0, pageW, pageH);
+        canvas.save();
+        clipPath.reset();
+        clipPath.addRoundRect(destRect, radius, radius, Path.Direction.CW);
+        canvas.clipPath(clipPath);
+        paint.setColor(Color.WHITE);
+        canvas.drawRect(destRect, paint);
+        canvas.drawBitmap(bitmap, null, destRect, paint);
+        canvas.restore();
+
+        // Queued edits preview: outline + new text, NO background box.
+        for (PdfEngine.Edit e : edits) drawEditPreview(canvas, e, s);
 
         // Tappable block highlights
         if (showBlocks) {
@@ -212,16 +277,59 @@ public final class PageView extends View {
                 if (isEdited(b)) continue;
                 float top = b.topFromTop(pageH);
                 boolean sel = b == selected;
+                tmpRect.set(b.x - 1.5f, top - 1f, b.x + b.width + 1.5f,
+                        top + b.height * 1.15f + 1f);
                 paint.setStyle(Paint.Style.FILL);
-                paint.setColor(sel ? 0x33F43F5E : 0x1A2DD4BF);
-                canvas.drawRect(b.x - 1, top, b.x + b.width + 1, top + b.height * 1.15f, paint);
+                paint.setColor(sel ? 0x26F43F5E : 0x142DD4BF);
+                canvas.drawRoundRect(tmpRect, 2.5f, 2.5f, paint);
                 paint.setStyle(Paint.Style.STROKE);
-                paint.setStrokeWidth((sel ? 1.6f : 0.8f) / s * fitScale());
-                paint.setColor(sel ? 0xFFF43F5E : 0x802DD4BF);
-                canvas.drawRect(b.x - 1, top, b.x + b.width + 1, top + b.height * 1.15f, paint);
+                paint.setStrokeWidth((sel ? 1.7f : 0.8f) / s * fitScale());
+                paint.setColor(sel ? 0xFFF43F5E : 0x662DD4BF);
+                canvas.drawRoundRect(tmpRect, 2.5f, 2.5f, paint);
+                if (sel) drawSelectionChrome(canvas, b, top, s);
             }
         }
         canvas.restore();
+    }
+
+    private void drawBackdrop(Canvas canvas) {
+        // Subtle dotted workspace backdrop; no allocations, cheap points.
+        paint.setStyle(Paint.Style.FILL);
+        paint.setColor(0xFF1B2130);
+        float step = 30f * getResources().getDisplayMetrics().density;
+        float r = 1.6f * getResources().getDisplayMetrics().density;
+        for (float y = step; y < getHeight(); y += step) {
+            for (float x = step; x < getWidth(); x += step) {
+                canvas.drawCircle(x, y, r, paint);
+            }
+        }
+    }
+
+    private void drawSelectionChrome(Canvas canvas, PdfEngine.TextBlock b, float top, float s) {
+        // Corner handles
+        float hr = 3.2f / s * fitScale();
+        paint.setStyle(Paint.Style.FILL);
+        paint.setColor(0xFFF43F5E);
+        canvas.drawCircle(b.x - 1.5f, top - 1f, hr, paint);
+        canvas.drawCircle(b.x + b.width + 1.5f, top - 1f, hr, paint);
+        canvas.drawCircle(b.x - 1.5f, top + b.height * 1.15f + 1f, hr, paint);
+        canvas.drawCircle(b.x + b.width + 1.5f, top + b.height * 1.15f + 1f, hr, paint);
+        // Font label chip above the block
+        String label = b.fontName;
+        int plus = label.indexOf('+');
+        if (plus == 6) label = label.substring(7);
+        textPaint.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        textPaint.setTextSize(10.5f / s * fitScale());
+        float tw = textPaint.measureText(label);
+        float pad = 5f / s * fitScale();
+        float chipH = 16f / s * fitScale();
+        float chipY = top - chipH - 5f / s * fitScale();
+        if (chipY < 2f) chipY = top + b.height * 1.15f + 5f / s * fitScale();
+        tmpRect.set(b.x - 1.5f, chipY, b.x - 1.5f + tw + pad * 2, chipY + chipH);
+        paint.setColor(0xFFF43F5E);
+        canvas.drawRoundRect(tmpRect, chipH / 2f, chipH / 2f, paint);
+        textPaint.setColor(Color.WHITE);
+        canvas.drawText(label, b.x - 1.5f + pad, chipY + chipH * 0.72f, textPaint);
     }
 
     private boolean isEdited(PdfEngine.TextBlock b) {
@@ -233,15 +341,23 @@ public final class PageView extends View {
         return false;
     }
 
-    private void drawEditPreview(Canvas canvas, PdfEngine.Edit e) {
+    private void drawEditPreview(Canvas canvas, PdfEngine.Edit e, float s) {
         float baselineFromTop = pageH - e.baselineY;
         if (e.type == PdfEngine.Edit.REPLACE || e.type == PdfEngine.Edit.DELETE) {
-            paint.setStyle(Paint.Style.FILL);
-            paint.setColor(e.bgColor);
+            // Accent outline marks the queued edit. The original glyphs
+            // stay visible in preview; on save Rust rewrites the operator
+            // in place, so no background box ever appears in the file.
             float top = baselineFromTop - e.fontSize * 1.04f;
-            canvas.drawRect(e.x - 1.5f, top, e.x + e.width + 1.5f,
-                    baselineFromTop + e.fontSize * 0.28f, paint);
-            if (e.type == PdfEngine.Edit.DELETE) return;
+            tmpRect.set(e.x - 1.5f, top, e.x + e.width + 1.5f,
+                    baselineFromTop + e.fontSize * 0.28f);
+            paint.setStyle(Paint.Style.STROKE);
+            paint.setStrokeWidth(1.2f / s * fitScale());
+            paint.setColor(e.type == PdfEngine.Edit.DELETE ? 0xFFEF4444 : 0xFFF43F5E);
+            canvas.drawRoundRect(tmpRect, 2.5f, 2.5f, paint);
+            if (e.type == PdfEngine.Edit.DELETE) {
+                canvas.drawLine(tmpRect.left, tmpRect.top, tmpRect.right, tmpRect.bottom, paint);
+                return;
+            }
         }
         if (e.newText == null || e.newText.isEmpty()) return;
         textPaint.setColor(e.textColor);
@@ -252,7 +368,7 @@ public final class PageView extends View {
             float natural = textPaint.measureText(e.newText);
             if (natural > 0) {
                 float sx = e.width / natural;
-                textPaint.setTextScaleX(Math.max(0.45f, Math.min(1.8f, sx)));
+                textPaint.setTextScaleX(Math.max(0.4f, Math.min(2.5f, sx)));
             }
         }
         canvas.drawText(e.newText, e.x, baselineFromTop, textPaint);
