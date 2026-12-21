@@ -79,10 +79,10 @@ jobs:
         run: gradle assembleDebug --no-daemon --stacktrace
 
       - name: Rename APK
-        run: cp app/build/outputs/apk/debug/app-debug.apk FontPDF-Editor-v2.0.0.apk
+        run: cp app/build/outputs/apk/debug/app-debug.apk FontPDF-Editor-v2.1.0.apk
 
       - name: Verify native libs inside APK
-        run: unzip -l FontPDF-Editor-v2.0.0.apk | grep -E "lib/.*\.so" || true
+        run: unzip -l FontPDF-Editor-v2.1.0.apk | grep -E "lib/.*\.so" || true
 
       # Artifact storage quota on this account is full, so the APK is
       # published as a GitHub Release asset (does not use artifact
@@ -91,15 +91,15 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create v2.0.0 FontPDF-Editor-v2.0.0.apk \
-            --title "FontPDF Editor v2.0.0 (Rust + C++)" \
-            --notes "Rust PDF engine + C++ JNI/color analysis + Java shell. Edits existing PDF text keeping the existing font (Exact original-font reuse, Matched system-font embed fallback). Open a PDF or create the sample, tap a highlighted line, edit, Save As." \
-          || gh release upload v2.0.0 FontPDF-Editor-v2.0.0.apk --clobber
+          gh release create v2.1.0 FontPDF-Editor-v2.1.0.apk \
+            --title "FontPDF Editor v2.1.0 (Rust + C++, all-language font detection, iOS UI)" \
+            --notes "All-language exact font detection (Bangla/English/Hindi/Arabic/Tamil + 30 scripts, exact name vs fingerprint confidence, Bijoy legacy flag), WYSIWYG preview (real edited PDF rendered, no old+new overlap), iOS-style glass UI. Rust PDF engine + C++ JNI/color + Java shell. In-place edit, no background box." \
+          || gh release upload v2.1.0 FontPDF-Editor-v2.1.0.apk --clobber
 
       - name: Upload APK artifact (best effort)
         continue-on-error: true
         uses: actions/upload-artifact@v4
         with:
           name: fontpdf-editor-debug
-          path: FontPDF-Editor-v2.0.0.apk
+          path: FontPDF-Editor-v2.1.0.apk
           retention-days: 14
