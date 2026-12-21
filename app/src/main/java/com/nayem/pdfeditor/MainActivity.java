@@ -12,6 +12,11 @@ import android.graphics.drawable.RippleDrawable;
 import android.graphics.pdf.PdfRenderer;
 import android.net.Uri;
 import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
+import android.content.res.Configuration;
+import android.view.HapticFeedbackConstants;
+import android.view.animation.OvershootInterpolator;
 import android.os.ParcelFileDescriptor;
 import android.text.Editable;
 import android.text.TextWatcher;
@@ -19,7 +24,7 @@ import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
 import android.widget.Button;
-import android.widget.CheckBox;
+import android.widget.Switch;
 import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.HorizontalScrollView;
@@ -48,18 +53,21 @@ public final class MainActivity extends Activity {
     private static final int REQ_OPEN = 1001;
     private static final int REQ_SAVE = 1002;
 
-    private static final int BG = 0xFF0B0E14;
-    private static final int CARD = 0xFF171C28;
-    private static final int CARD2 = 0xFF1F2635;
-    private static final int TEXT = 0xFFF2F4F8;
-    private static final int MUTED = 0xFF9AA3B2;
-    private static final int ACCENT = 0xFFF43F5E;
-    private static final int TEAL = 0xFF2DD4BF;
-    // Design tokens (one product look): neutrals + single accent.
-    private static final int SURFACE = 0xFF171C28;
-    private static final int BORDER = 0xFF2A3247;
-    private static final float RADIUS_BTN = 14f;
-    private static final float RADIUS_CARD = 16f;
+    // iOS-style design tokens (original implementation, system sans).
+    // Light/dark follow the system appearance; set in onCreate.
+    private boolean darkTheme = true;
+    private int BG = 0xFF000000;
+    private int CARD = 0xFF1C1C1E;
+    private int CARD2 = 0xFF2C2C2E;
+    private int TEXT = 0xFFFFFFFF;
+    private int MUTED = 0xFF98989F;
+    private int ACCENT = 0xFF0A84FF;   // iOS system blue (dark)
+    private int TEAL = 0xFF30D158;     // iOS system green (dark)
+    private int SURFACE = 0xFF1C1C1E;
+    private int BORDER = 0x33FFFFFF;   // hairline separator
+    private int GLASS = 0xD92C2C2E;    // translucent frosted surface
+    private static final float RADIUS_BTN = 999f;
+    private static final float RADIUS_CARD = 20f;
 
     private PdfEngine engine;
     private PdfRenderer renderer;
@@ -88,16 +96,26 @@ public final class MainActivity extends Activity {
     private ProgressBar progressBar;
     private View welcomeCard;
     private final java.util.Map<Integer, Bitmap> pageCache = new java.util.HashMap<>();
+    // WYSIWYG preview: render the real edited PDF (Rust apply output),
+    // never overlay text on the original bitmap.
+    private File originalFile;
+    private final Handler previewHandler = new Handler(Looper.getMainLooper());
+    private final java.util.concurrent.ExecutorService previewExecutor =
+            java.util.concurrent.Executors.newSingleThreadExecutor();
+    private int previewGeneration = 0;
+    private final java.util.List<Button> swatchButtons = new ArrayList<>();
 
     // Edit panel
     private LinearLayout panel;
     private TextView panelTitle;
     private TextView panelFontInfo;
+    private TextView panelLangChip;
+    private TextView panelCoverage;
     private TextView panelBadge;
     private TextView panelWarn;
     private EditText panelText;
     private TextView sizeLabel;
-    private CheckBox fitCheck;
+    private Switch fitCheck;
     private LinearLayout styleRow;
     private Button deleteBtn;
 
@@ -124,6 +142,17 @@ public final class MainActivity extends Activity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        int night = getResources().getConfiguration().uiMode
+                & Configuration.UI_MODE_NIGHT_MASK;
+        darkTheme = night != Configuration.UI_MODE_NIGHT_NO;
+        if (!darkTheme) {
+            BG = 0xFFF2F2F7; CARD = 0xFFFFFFFF; CARD2 = 0xFFF2F2F7;
+            TEXT = 0xFF000000; MUTED = 0xFF6C6C70;
+            ACCENT = 0xFF007AFF; TEAL = 0xFF248A3D;
+            SURFACE = 0xFFFFFFFF; BORDER = 0x33000000; GLASS = 0xD9FFFFFF;
+        }
+        getWindow().setStatusBarColor(BG);
+        getWindow().setNavigationBarColor(BG);
         // Native stack: Rust PDF engine + C++ JNI/color (see NativeBridge).
         buildUi();
         Intent intent = getIntent();
@@ -171,6 +200,16 @@ public final class MainActivity extends Activity {
         return g;
     }
 
+    /** Frosted glass surface: translucent fill + hairline border.
+     *  Simulated cheaply (no real-time blur) for smoothness. */
+    private GradientDrawable glass(float radiusDp) {
+        GradientDrawable g = new GradientDrawable();
+        g.setColor(GLASS);
+        g.setCornerRadius(dp(radiusDp));
+        g.setStroke(Math.max(1, dp(1)), BORDER);
+        return g;
+    }
+
     private RippleDrawable ripple(GradientDrawable bg) {
         return new RippleDrawable(ColorStateList.valueOf(0x33FFFFFF), bg, null);
     }
@@ -179,7 +218,7 @@ public final class MainActivity extends Activity {
         v.setOnTouchListener((view, event) -> {
             switch (event.getActionMasked()) {
                 case android.view.MotionEvent.ACTION_DOWN:
-                    view.animate().scaleX(0.97f).scaleY(0.97f).setDuration(90).start();
+                    view.animate().scaleX(0.96f).scaleY(0.96f).setDuration(90).start();
                     break;
                 case android.view.MotionEvent.ACTION_UP:
                 case android.view.MotionEvent.ACTION_CANCEL:
@@ -214,15 +253,16 @@ public final class MainActivity extends Activity {
         b.setLetterSpacing(0.02f);
         b.setTypeface(android.graphics.Typeface.create("sans-serif-medium",
                 android.graphics.Typeface.NORMAL));
-        b.setTextColor(accent ? Color.WHITE : TEXT);
-        b.setBackground(ripple(roundedStroke(accent ? ACCENT : CARD2,
-                RADIUS_BTN, accent ? 0 : BORDER)));
-        b.setPadding(dp(14), dp(8), dp(14), dp(8));
-        b.setMinHeight(dp(48));
-        b.setElevation(accent ? dp(3) : dp(1));
+        b.setTextColor(accent ? Color.WHITE : ACCENT);
+        b.setBackground(ripple(accent
+                ? rounded(ACCENT, RADIUS_BTN)
+                : roundedStroke(darkTheme ? 0x2E0A84FF : 0x1A007AFF, RADIUS_BTN, 0)));
+        b.setPadding(dp(16), dp(8), dp(16), dp(8));
+        b.setMinHeight(dp(46));
+        b.setElevation(0);
         b.setStateListAnimator(null);
         if (iconRes != 0) {
-            b.setCompoundDrawables(icon(iconRes, accent ? Color.WHITE : TEXT, 19),
+            b.setCompoundDrawables(icon(iconRes, accent ? Color.WHITE : ACCENT, 19),
                     null, null, null);
             b.setCompoundDrawablePadding(dp(7));
         }
@@ -236,17 +276,17 @@ public final class MainActivity extends Activity {
 
     private ImageButton iconButton(int iconRes, String desc, boolean accent) {
         ImageButton b = new ImageButton(this);
-        b.setImageDrawable(icon(iconRes, accent ? Color.WHITE : TEXT, 22));
+        b.setImageDrawable(icon(iconRes, accent ? Color.WHITE : ACCENT, 21));
         b.setContentDescription(desc);
         GradientDrawable bg = new GradientDrawable();
         bg.setShape(GradientDrawable.OVAL);
-        bg.setColor(accent ? ACCENT : CARD2);
+        bg.setColor(accent ? ACCENT : GLASS);
         if (!accent) bg.setStroke(Math.max(1, dp(1)), BORDER);
         b.setBackground(ripple(bg));
-        b.setMinimumWidth(dp(48));
-        b.setMinimumHeight(dp(48));
-        b.setPadding(dp(12), dp(12), dp(12), dp(12));
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(dp(48), dp(48));
+        b.setMinimumWidth(dp(42));
+        b.setMinimumHeight(dp(42));
+        b.setPadding(dp(10), dp(10), dp(10), dp(10));
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(dp(42), dp(42));
         lp.setMargins(dp(3), dp(3), dp(3), dp(3));
         b.setLayoutParams(lp);
         pressFeedback(b);
@@ -263,64 +303,59 @@ public final class MainActivity extends Activity {
     }
 
     private void buildUi() {
-        LinearLayout root = new LinearLayout(this);
-        root.setOrientation(LinearLayout.VERTICAL);
+        // iOS layout: slim translucent top bar, page gets maximum space,
+        // floating glass tab bar + tool pill, sheet overlays everything.
+        FrameLayout root = new FrameLayout(this);
         root.setBackgroundColor(BG);
 
-        // Slim top app bar: mark + title/doc + save/share icon actions
+        LinearLayout column = new LinearLayout(this);
+        column.setOrientation(LinearLayout.VERTICAL);
+        column.setLayoutParams(new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        root.addView(column);
+
+        // Slim top bar: small mark + doc title + circular glass actions
         LinearLayout header = new LinearLayout(this);
         header.setOrientation(LinearLayout.HORIZONTAL);
         header.setGravity(Gravity.CENTER_VERTICAL);
-        header.setPadding(dp(14), dp(12), dp(10), dp(2));
+        header.setPadding(dp(16), dp(10), dp(12), dp(6));
         ImageView mark = new ImageView(this);
-        mark.setImageDrawable(icon(R.drawable.ic_logo, Color.WHITE, 24));
-        mark.setBackground(rounded(ACCENT, 12));
-        mark.setPadding(dp(9), dp(9), dp(9), dp(9));
-        LinearLayout.LayoutParams markLp = new LinearLayout.LayoutParams(dp(44), dp(44));
-        markLp.setMargins(0, 0, dp(11), 0);
+        mark.setImageDrawable(icon(R.drawable.ic_logo, Color.WHITE, 20));
+        mark.setBackground(rounded(ACCENT, 11));
+        mark.setPadding(dp(8), dp(8), dp(8), dp(8));
+        LinearLayout.LayoutParams markLp = new LinearLayout.LayoutParams(dp(38), dp(38));
+        markLp.setMargins(0, 0, dp(10), 0);
         mark.setLayoutParams(markLp);
         header.addView(mark);
         LinearLayout titleCol = new LinearLayout(this);
         titleCol.setOrientation(LinearLayout.VERTICAL);
         titleCol.setLayoutParams(new LinearLayout.LayoutParams(0,
                 ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        titleCol.addView(label("FontPDF Editor", 19, TEXT, true));
-        fileLabel = label("Existing font rekhe, in-place PDF text edit", 12, MUTED, false);
+        TextView appTitle = label("FontPDF Editor", 17, TEXT, true);
+        titleCol.addView(appTitle);
+        fileLabel = label("Existing font rekhe in-place edit", 12, MUTED, false);
+        fileLabel.setSingleLine(true);
+        fileLabel.setEllipsize(android.text.TextUtils.TruncateAt.MIDDLE);
         titleCol.addView(fileLabel);
         header.addView(titleCol);
+        ImageButton openBtn = iconButton(R.drawable.ic_folder, "Open PDF", false);
+        openBtn.setOnClickListener(v -> pickPdf());
         ImageButton saveBtn = iconButton(R.drawable.ic_save, "Save As", false);
         saveBtn.setOnClickListener(v -> startSave());
         ImageButton shareBtn = iconButton(R.drawable.ic_share, "Share", false);
         shareBtn.setOnClickListener(v -> shareEdited());
+        header.addView(openBtn);
         header.addView(saveBtn);
         header.addView(shareBtn);
-        root.addView(header);
+        column.addView(header);
 
-        // Slim loading indicator (native work runs off the UI thread)
         progressBar = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
         progressBar.setIndeterminate(true);
         progressBar.setVisibility(View.GONE);
         progressBar.setLayoutParams(new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(3)));
-        root.addView(progressBar);
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(2)));
+        column.addView(progressBar);
 
-        // Open / Sample actions
-        LinearLayout actions = new LinearLayout(this);
-        actions.setOrientation(LinearLayout.HORIZONTAL);
-        actions.setPadding(dp(10), dp(4), dp(10), dp(2));
-        Button openBtn = pillIcon("Open PDF", R.drawable.ic_folder, true);
-        openBtn.setLayoutParams(new LinearLayout.LayoutParams(0,
-                ViewGroup.LayoutParams.WRAP_CONTENT, 1.2f));
-        openBtn.setOnClickListener(v -> pickPdf());
-        Button sampleBtn = pillIcon("Sample PDF", R.drawable.ic_sample, false);
-        sampleBtn.setLayoutParams(new LinearLayout.LayoutParams(0,
-                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        sampleBtn.setOnClickListener(v -> createSample());
-        actions.addView(openBtn);
-        actions.addView(sampleBtn);
-        root.addView(actions);
-
-        // Content sections
         FrameLayout content = new FrameLayout(this);
         content.setLayoutParams(new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
@@ -332,31 +367,56 @@ public final class MainActivity extends Activity {
         content.addView(editsSection);
         content.addView(fontsSection);
         content.addView(helpSection);
-        root.addView(content);
+        column.addView(content);
 
-        // Bottom tabs — each section its own view
+        // Floating glass bottom tab bar (iOS style)
         LinearLayout tabs = new LinearLayout(this);
         tabs.setOrientation(LinearLayout.HORIZONTAL);
-        tabs.setBackgroundColor(CARD);
-        tabs.setPadding(dp(6), dp(6), dp(6), dp(10));
+        tabs.setBackground(glass(28));
+        tabs.setElevation(dp(12));
+        tabs.setPadding(dp(6), dp(6), dp(6), dp(6));
+        FrameLayout.LayoutParams tabsLp = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        tabsLp.gravity = Gravity.BOTTOM;
+        tabsLp.setMargins(dp(16), 0, dp(16), dp(14));
+        tabs.setLayoutParams(tabsLp);
         String[] names = {"Editor", "Edits", "Fonts", "Help"};
         int[] tabIcons = {R.drawable.ic_editor, R.drawable.ic_list,
                 R.drawable.ic_fonts, R.drawable.ic_help};
         tabButtons = new Button[4];
         for (int i = 0; i < 4; i++) {
             final int idx = i;
-            Button b = pillIcon(names[i], tabIcons[i], false);
-            b.setLayoutParams(new LinearLayout.LayoutParams(0,
-                    ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-            b.setCompoundDrawables(null, icon(tabIcons[i], TEXT, 21), null, null);
+            Button b = new Button(this);
+            b.setText(names[i]);
+            b.setTextSize(11);
+            b.setAllCaps(false);
+            b.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+            b.setCompoundDrawables(null, icon(tabIcons[i], MUTED, 22), null, null);
             b.setCompoundDrawablePadding(dp(2));
             b.setPadding(dp(4), dp(7), dp(4), dp(7));
-            b.setOnClickListener(v -> showSection(idx));
+            b.setMinHeight(dp(52));
+            b.setStateListAnimator(null);
+            b.setLayoutParams(new LinearLayout.LayoutParams(0,
+                    ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+            b.setOnClickListener(v -> {
+                v.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP);
+                showSection(idx);
+            });
+            pressFeedback(b);
             tabButtons[i] = b;
             tabs.addView(b);
         }
         editsTabBtn = tabButtons[1];
         root.addView(tabs);
+
+        // Edit sheet overlays tab bar (iOS sheet behaviour)
+        panel = buildEditPanel();
+        panel.setVisibility(View.GONE);
+        FrameLayout.LayoutParams panelLp = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        panelLp.gravity = Gravity.BOTTOM;
+        panel.setLayoutParams(panelLp);
+        root.addView(panel);
 
         setContentView(root);
         showSection(0);
@@ -373,96 +433,151 @@ public final class MainActivity extends Activity {
                 R.drawable.ic_fonts, R.drawable.ic_help};
         for (int i = 0; i < tabButtons.length; i++) {
             boolean active = i == idx;
-            // Active tab: accent pill indicator + white icon/label.
-            tabButtons[i].setBackground(ripple(roundedStroke(
-                    active ? ACCENT : CARD, 16, 0)));
-            tabButtons[i].setTextColor(active ? Color.WHITE : MUTED);
+            tabButtons[i].setBackground(ripple(rounded(
+                    active ? (darkTheme ? 0x2E0A84FF : 0x1A007AFF) : 0x00000000, 22)));
+            tabButtons[i].setTextColor(active ? ACCENT : MUTED);
             tabButtons[i].setCompoundDrawables(null,
-                    icon(tabIcons[i], active ? Color.WHITE : MUTED, 21), null, null);
+                    icon(tabIcons[i], active ? ACCENT : MUTED, 22), null, null);
             tabButtons[i].setCompoundDrawablePadding(dp(2));
         }
         View[] sections = {editorSection, editsSection, fontsSection, helpSection};
         sections[idx].setAlpha(0f);
-        sections[idx].animate().alpha(1f).setDuration(180).start();
+        sections[idx].setTranslationY(dp(8));
+        sections[idx].animate().alpha(1f).translationY(0f).setDuration(220)
+                .setInterpolator(new android.view.animation.DecelerateInterpolator())
+                .start();
         if (idx == 1) refreshEditsSection();
         if (idx == 2) refreshFontsSection();
     }
 
     private View buildEditorSection() {
-        LinearLayout col = new LinearLayout(this);
-        col.setOrientation(LinearLayout.VERTICAL);
-
-        // Page toolbar
-        HorizontalScrollView hscroll = new HorizontalScrollView(this);
-        hscroll.setHorizontalScrollBarEnabled(false);
-        LinearLayout bar = new LinearLayout(this);
-        bar.setOrientation(LinearLayout.HORIZONTAL);
-        bar.setGravity(Gravity.CENTER_VERTICAL);
-        bar.setPadding(dp(10), dp(2), dp(10), dp(2));
-        Button prev = pillIcon("", R.drawable.ic_chev_left, false);
-        prev.setOnClickListener(v -> goPage(currentPage - 1));
-        pageLabel = label("Page – / –", 13, TEXT, true);
-        pageLabel.setPadding(dp(8), 0, dp(8), 0);
-        Button next = pillIcon("", R.drawable.ic_chev_right, false);
-        next.setOnClickListener(v -> goPage(currentPage + 1));
-        editToggleBtn = pillIcon("Edit", R.drawable.ic_pencil, false);
-        editToggleBtn.setOnClickListener(v -> {
-            editMode = !editMode;
-            if (editMode) addMode = false;
-            syncModeButtons();
-        });
-        addToggleBtn = pillIcon("Add text", R.drawable.ic_text_add, false);
-        addToggleBtn.setOnClickListener(v -> {
-            addMode = !addMode;
-            if (addMode) editMode = false;
-            syncModeButtons();
-        });
-        Button undo = pillIcon("", R.drawable.ic_undo, false);
-        undo.setContentDescription("Undo");
-        undo.setOnClickListener(v -> undoLast());
-        Button zoomFit = pillIcon("", R.drawable.ic_zoom_fit, false);
-        zoomFit.setContentDescription("Zoom fit");
-        zoomFit.setOnClickListener(v -> pageView.zoomFit());
-        bar.addView(prev);
-        bar.addView(pageLabel);
-        bar.addView(next);
-        bar.addView(editToggleBtn);
-        bar.addView(addToggleBtn);
-        bar.addView(undo);
-        bar.addView(zoomFit);
-        hscroll.addView(bar);
-        col.addView(hscroll);
-
-        banner = label("", 12.5f, 0xFFFFC46B, false);
-        banner.setPadding(dp(16), dp(6), dp(16), dp(6));
-        banner.setBackgroundColor(0xFF2A2113);
-        banner.setVisibility(View.GONE);
-        col.addView(banner);
-
         FrameLayout stage = new FrameLayout(this);
-        stage.setLayoutParams(new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
         pageView = new PageView(this);
+        pageView.setDarkTheme(darkTheme);
         pageView.setLayoutParams(new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         pageView.setTapListener((pdfX, pdfYFromTop) -> onPageTap(pdfX, pdfYFromTop));
+        pageView.setPageSwipeListener(dir -> goPage(currentPage + dir));
         stage.addView(pageView);
+
+        banner = label("", 12.5f, darkTheme ? 0xFFFF9F0A : 0xFFB25000, false);
+        banner.setPadding(dp(14), dp(9), dp(14), dp(9));
+        banner.setBackground(glass(16));
+        banner.setVisibility(View.GONE);
+        FrameLayout.LayoutParams bannerLp = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        bannerLp.gravity = Gravity.TOP;
+        bannerLp.setMargins(dp(14), dp(8), dp(14), 0);
+        banner.setLayoutParams(bannerLp);
+        stage.addView(banner);
+
         welcomeCard = buildWelcomeCard();
         stage.addView(welcomeCard);
-        col.addView(stage);
 
-        panel = buildEditPanel();
-        panel.setVisibility(View.GONE);
-        col.addView(panel);
+        // Floating glass tool pill above the tab bar
+        LinearLayout toolPill = new LinearLayout(this);
+        toolPill.setOrientation(LinearLayout.HORIZONTAL);
+        toolPill.setGravity(Gravity.CENTER_VERTICAL);
+        toolPill.setBackground(glass(999));
+        toolPill.setElevation(dp(10));
+        toolPill.setPadding(dp(6), dp(5), dp(6), dp(5));
+        FrameLayout.LayoutParams toolLp = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        toolLp.gravity = Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL;
+        toolLp.setMargins(dp(10), 0, dp(10), dp(92));
+        toolPill.setLayoutParams(toolLp);
+
+        Button prev = toolIconBtn(R.drawable.ic_chev_left, "Previous page");
+        prev.setOnClickListener(v -> goPage(currentPage - 1));
+        pageLabel = label("– / –", 13, TEXT, true);
+        pageLabel.setPadding(dp(4), 0, dp(4), 0);
+        Button next = toolIconBtn(R.drawable.ic_chev_right, "Next page");
+        next.setOnClickListener(v -> goPage(currentPage + 1));
+        toolPill.addView(prev);
+        toolPill.addView(pageLabel);
+        toolPill.addView(next);
+        toolPill.addView(divider());
+
+        // Segmented control: Edit | Add text
+        LinearLayout segmented = new LinearLayout(this);
+        segmented.setOrientation(LinearLayout.HORIZONTAL);
+        segmented.setBackground(rounded(darkTheme ? 0xFF3A3A3C : 0xFFE3E3E8, 999));
+        segmented.setPadding(dp(3), dp(3), dp(3), dp(3));
+        editToggleBtn = segmentBtn("Edit", R.drawable.ic_pencil);
+        editToggleBtn.setOnClickListener(v -> {
+            editMode = true;
+            addMode = false;
+            v.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP);
+            syncModeButtons();
+        });
+        addToggleBtn = segmentBtn("Add", R.drawable.ic_text_add);
+        addToggleBtn.setOnClickListener(v -> {
+            addMode = true;
+            editMode = false;
+            v.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP);
+            syncModeButtons();
+        });
+        segmented.addView(editToggleBtn);
+        segmented.addView(addToggleBtn);
+        toolPill.addView(segmented);
+        toolPill.addView(divider());
+
+        Button undo = toolIconBtn(R.drawable.ic_undo, "Undo");
+        undo.setOnClickListener(v -> undoLast());
+        Button zoomFit = toolIconBtn(R.drawable.ic_zoom_fit, "Zoom fit");
+        zoomFit.setOnClickListener(v -> pageView.zoomFit());
+        toolPill.addView(undo);
+        toolPill.addView(zoomFit);
+        stage.addView(toolPill);
+
         syncModeButtons();
-        return col;
+        return stage;
+    }
+
+    private Button toolIconBtn(int iconRes, String desc) {
+        Button b = new Button(this);
+        b.setContentDescription(desc);
+        b.setBackground(ripple(rounded(0x00000000, 999)));
+        b.setCompoundDrawables(icon(iconRes, ACCENT, 20), null, null, null);
+        b.setPadding(dp(9), dp(9), dp(9), dp(9));
+        b.setMinWidth(dp(42));
+        b.setMinHeight(dp(42));
+        b.setStateListAnimator(null);
+        b.setLayoutParams(new LinearLayout.LayoutParams(dp(42), dp(42)));
+        pressFeedback(b);
+        return b;
+    }
+
+    private Button segmentBtn(String text, int iconRes) {
+        Button b = new Button(this);
+        b.setText(text);
+        b.setTextSize(13);
+        b.setAllCaps(false);
+        b.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        b.setCompoundDrawables(icon(iconRes, TEXT, 16), null, null, null);
+        b.setCompoundDrawablePadding(dp(5));
+        b.setPadding(dp(13), dp(6), dp(13), dp(6));
+        b.setMinHeight(dp(38));
+        b.setStateListAnimator(null);
+        pressFeedback(b);
+        return b;
+    }
+
+    private View divider() {
+        View v = new View(this);
+        v.setBackgroundColor(BORDER);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                Math.max(1, dp(1)), dp(24));
+        lp.setMargins(dp(5), 0, dp(5), 0);
+        v.setLayoutParams(lp);
+        return v;
     }
 
     private View buildWelcomeCard() {
         LinearLayout card = new LinearLayout(this);
         card.setOrientation(LinearLayout.VERTICAL);
         card.setGravity(Gravity.CENTER_HORIZONTAL);
-        card.setBackground(roundedStroke(SURFACE, 20, BORDER));
+        card.setBackground(glass(28));
         card.setElevation(dp(6));
         card.setPadding(dp(24), dp(26), dp(24), dp(22));
         FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(
@@ -472,16 +587,17 @@ public final class MainActivity extends Activity {
         card.setLayoutParams(lp);
         ImageView mark = new ImageView(this);
         mark.setImageDrawable(icon(R.drawable.ic_logo, Color.WHITE, 34));
-        mark.setBackground(rounded(ACCENT, 16));
+        mark.setBackground(rounded(ACCENT, 20));
         mark.setPadding(dp(13), dp(13), dp(13), dp(13));
         mark.setLayoutParams(new LinearLayout.LayoutParams(dp(64), dp(64)));
         card.addView(mark);
-        TextView title = label("FontPDF Editor", 21, TEXT, true);
+        TextView title = label("FontPDF Editor", 28, TEXT, true);
         title.setGravity(Gravity.CENTER);
         title.setPadding(0, dp(14), 0, dp(4));
         card.addView(title);
         TextView sub = label("Existing font rekhe, background box chara\n"
-                + "in-place PDF text edit korun.", 13.5f, MUTED, false);
+                + "in-place PDF text edit korun. Bangla, English, Hindi,\n"
+                + "Arabic shoho shob language-er exact font detect hobe.", 14, MUTED, false);
         sub.setGravity(Gravity.CENTER);
         sub.setLineSpacing(dp(3), 1f);
         card.addView(sub);
@@ -495,7 +611,7 @@ public final class MainActivity extends Activity {
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         sample.setOnClickListener(v -> createSample());
         card.addView(sample);
-        TextView hint = label("Rust engine + C++ color analysis · Java shell", 11.5f, MUTED, false);
+        TextView hint = label("Rust engine · C++ color analysis · iOS-style UI", 11.5f, MUTED, false);
         hint.setGravity(Gravity.CENTER);
         hint.setPadding(0, dp(10), 0, 0);
         card.addView(hint);
@@ -509,31 +625,38 @@ public final class MainActivity extends Activity {
     }
 
     private void syncModeButtons() {
-        editToggleBtn.setBackground(ripple(roundedStroke(
-                editMode ? TEAL : CARD2, RADIUS_BTN, editMode ? 0 : BORDER)));
-        editToggleBtn.setTextColor(editMode ? 0xFF06231F : TEXT);
-        editToggleBtn.setCompoundDrawables(
-                icon(R.drawable.ic_pencil, editMode ? 0xFF06231F : TEXT, 19), null, null, null);
-        addToggleBtn.setBackground(ripple(roundedStroke(
-                addMode ? TEAL : CARD2, RADIUS_BTN, addMode ? 0 : BORDER)));
-        addToggleBtn.setTextColor(addMode ? 0xFF06231F : TEXT);
-        addToggleBtn.setCompoundDrawables(
-                icon(R.drawable.ic_text_add, addMode ? 0xFF06231F : TEXT, 19), null, null, null);
+        if (editToggleBtn == null || addToggleBtn == null) return;
+        styleSegment(editToggleBtn, editMode, R.drawable.ic_pencil);
+        styleSegment(addToggleBtn, addMode, R.drawable.ic_text_add);
         if (pageView != null) pageView.setShowBlocks(editMode);
+    }
+
+    private void styleSegment(Button b, boolean active, int iconRes) {
+        b.setBackground(ripple(rounded(
+                active ? (darkTheme ? 0xFF636366 : 0xFFFFFFFF) : 0x00000000, 999)));
+        b.setTextColor(active ? TEXT : MUTED);
+        b.setCompoundDrawables(icon(iconRes, active ? TEXT : MUTED, 16), null, null, null);
+        b.setCompoundDrawablePadding(dp(5));
+        if (active) {
+            b.setScaleX(0.96f);
+            b.setScaleY(0.96f);
+            b.animate().scaleX(1f).scaleY(1f).setDuration(240)
+                    .setInterpolator(new OvershootInterpolator(1.6f)).start();
+        }
     }
 
     private LinearLayout buildEditPanel() {
         LinearLayout p = new LinearLayout(this);
         p.setOrientation(LinearLayout.VERTICAL);
         GradientDrawable sheetBg = new GradientDrawable();
-        sheetBg.setColor(SURFACE);
-        sheetBg.setCornerRadii(new float[]{dp(22), dp(22), dp(22), dp(22), 0, 0, 0, 0});
+        sheetBg.setColor(darkTheme ? 0xF21C1C1E : 0xF2FFFFFF);
+        sheetBg.setCornerRadii(new float[]{dp(28), dp(28), dp(28), dp(28), 0, 0, 0, 0});
         sheetBg.setStroke(Math.max(1, dp(1)), BORDER);
         p.setBackground(sheetBg);
-        p.setElevation(dp(10));
-        p.setPadding(dp(16), dp(8), dp(16), dp(14));
+        p.setElevation(dp(16));
+        p.setPadding(dp(20), dp(8), dp(20), dp(30));
         View handle = new View(this);
-        handle.setBackground(rounded(0xFF3A4358, 3));
+        handle.setBackground(rounded(darkTheme ? 0xFF48484A : 0xFFC7C7CC, 3));
         LinearLayout.LayoutParams handleLp = new LinearLayout.LayoutParams(dp(44), dp(5));
         handleLp.gravity = Gravity.CENTER_HORIZONTAL;
         handleLp.setMargins(0, dp(2), 0, dp(10));
@@ -543,7 +666,7 @@ public final class MainActivity extends Activity {
         LinearLayout titleRow = new LinearLayout(this);
         titleRow.setOrientation(LinearLayout.HORIZONTAL);
         titleRow.setGravity(Gravity.CENTER_VERTICAL);
-        panelTitle = label("Edit text", 15, TEXT, true);
+        panelTitle = label("Edit text", 17, TEXT, true);
         panelTitle.setLayoutParams(new LinearLayout.LayoutParams(0,
                 ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         panelBadge = label("", 11.5f, Color.WHITE, true);
@@ -552,10 +675,24 @@ public final class MainActivity extends Activity {
         titleRow.addView(panelBadge);
         p.addView(titleRow);
 
-        panelFontInfo = label("", 12, MUTED, false);
+        panelLangChip = label("", 12.5f, ACCENT, true);
+        panelLangChip.setPadding(dp(10), dp(4), dp(10), dp(4));
+        panelLangChip.setBackground(rounded(darkTheme ? 0x2E0A84FF : 0x1A007AFF, 999));
+        LinearLayout.LayoutParams chipLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        chipLp.setMargins(0, dp(8), 0, dp(2));
+        panelLangChip.setLayoutParams(chipLp);
+        p.addView(panelLangChip);
+
+        panelFontInfo = label("", 13, MUTED, false);
+        panelFontInfo.setPadding(0, dp(4), 0, 0);
         p.addView(panelFontInfo);
 
-        panelWarn = label("", 12, 0xFFFFC46B, false);
+        panelCoverage = label("", 12.5f, MUTED, false);
+        panelCoverage.setPadding(0, dp(3), 0, 0);
+        p.addView(panelCoverage);
+
+        panelWarn = label("", 12.5f, darkTheme ? 0xFFFF9F0A : 0xFFB25000, false);
         panelWarn.setVisibility(View.GONE);
         p.addView(panelWarn);
 
@@ -563,9 +700,9 @@ public final class MainActivity extends Activity {
         panelText.setTextColor(TEXT);
         panelText.setHintTextColor(MUTED);
         panelText.setHint("New text likhun");
-        panelText.setTextSize(16);
-        panelText.setBackground(rounded(CARD2, 10));
-        panelText.setPadding(dp(12), dp(10), dp(12), dp(10));
+        panelText.setTextSize(17);
+        panelText.setBackground(rounded(CARD2, 14));
+        panelText.setPadding(dp(14), dp(12), dp(14), dp(12));
         LinearLayout.LayoutParams etLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         etLp.setMargins(0, dp(8), 0, dp(4));
@@ -596,8 +733,8 @@ public final class MainActivity extends Activity {
         Button boldBtn = pill("Bold", false);
         boldBtn.setOnClickListener(v -> {
             panelBold = !panelBold;
-            boldBtn.setBackground(rounded(panelBold ? TEAL : CARD2, 10));
-            boldBtn.setTextColor(panelBold ? 0xFF06231F : TEXT);
+            boldBtn.setBackground(rounded(panelBold ? ACCENT : CARD2, 999));
+            boldBtn.setTextColor(panelBold ? Color.WHITE : ACCENT);
             updateBadge();
         });
         styleRow.addView(boldBtn);
@@ -613,11 +750,16 @@ public final class MainActivity extends Activity {
         sizeLabel.setPadding(dp(6), 0, dp(6), 0);
         Button sizePlus = pill("A+", false);
         sizePlus.setOnClickListener(v -> changeSize(1f));
-        fitCheck = new CheckBox(this);
-        fitCheck.setText("Fit original width");
+        fitCheck = new Switch(this);
+        fitCheck.setText("Fit width");
         fitCheck.setTextColor(TEXT);
-        fitCheck.setTextSize(12.5f);
+        fitCheck.setTextSize(13);
         fitCheck.setChecked(true);
+        fitCheck.setThumbTintList(ColorStateList.valueOf(Color.WHITE));
+        fitCheck.setTrackTintList(new ColorStateList(
+                new int[][]{{android.R.attr.state_checked}, {}},
+                new int[]{TEAL, darkTheme ? 0xFF48484A : 0xFFE3E3E8}));
+        fitCheck.setPadding(dp(10), 0, 0, 0);
         controls.addView(sizeMinus);
         controls.addView(sizeLabel);
         controls.addView(sizePlus);
@@ -636,15 +778,30 @@ public final class MainActivity extends Activity {
         colors.addView(autoBtn);
         for (final int c : colorPresets) {
             Button sw = new Button(this);
-            sw.setBackground(rounded(c, 8));
-            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(dp(34), dp(34));
-            lp.setMargins(dp(3), dp(3), dp(3), dp(3));
+            GradientDrawable circle = new GradientDrawable();
+            circle.setShape(GradientDrawable.OVAL);
+            circle.setColor(c);
+            circle.setStroke(Math.max(1, dp(1)), BORDER);
+            sw.setBackground(circle);
+            sw.setTag(c);
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(dp(32), dp(32));
+            lp.setMargins(dp(4), dp(4), dp(4), dp(4));
             sw.setLayoutParams(lp);
             sw.setOnClickListener(v -> {
                 panelColorAuto = false;
                 panelColor = c;
-                toast("Color selected");
+                for (Button other : swatchButtons) {
+                    GradientDrawable d = new GradientDrawable();
+                    d.setShape(GradientDrawable.OVAL);
+                    d.setColor((Integer) other.getTag());
+                    d.setStroke(dp(other == sw ? 3 : 1),
+                            other == sw ? ACCENT : BORDER);
+                    other.setBackground(d);
+                }
+                v.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP);
             });
+            pressFeedback(sw);
+            swatchButtons.add(sw);
             colors.addView(sw);
         }
         p.addView(colors);
@@ -656,6 +813,11 @@ public final class MainActivity extends Activity {
                 ViewGroup.LayoutParams.WRAP_CONTENT, 1.4f));
         apply.setOnClickListener(v -> applyPanel());
         deleteBtn = pillIcon("Delete", R.drawable.ic_trash, false);
+        deleteBtn.setTextColor(darkTheme ? 0xFFFF453A : 0xFFFF3B30);
+        deleteBtn.setBackground(ripple(rounded(
+                darkTheme ? 0x2EFF453A : 0x1AFF3B30, 999)));
+        deleteBtn.setCompoundDrawables(icon(R.drawable.ic_trash,
+                darkTheme ? 0xFFFF453A : 0xFFFF3B30, 19), null, null, null);
         deleteBtn.setLayoutParams(new LinearLayout.LayoutParams(0,
                 ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         deleteBtn.setOnClickListener(v -> deletePanel());
@@ -674,12 +836,12 @@ public final class MainActivity extends Activity {
         ScrollView sv = new ScrollView(this);
         LinearLayout col = new LinearLayout(this);
         col.setOrientation(LinearLayout.VERTICAL);
-        col.setPadding(dp(16), dp(12), dp(16), dp(24));
-        col.addView(label(isEdits ? "Edits" : "Document fonts", 19, TEXT, true));
+        col.setPadding(dp(20), dp(14), dp(20), dp(120));
+        col.addView(label(isEdits ? "Edits" : "Fonts", 32, TEXT, true));
         col.addView(label(isEdits
-                ? "Prottek edit ekhane thakbe. Save korle notun PDF toiri hobe — original file bodlabe na."
-                : "Ei PDF-e je font gulo ache. Subset font-e notun letter nao thakte pare — tokhon Matched font use hobe.",
-                12.5f, MUTED, false));
+                ? "Prottek edit ekhane thakbe. Preview-te real edited PDF-i dekhabe — Save korle notun PDF toiri hobe, original file bodlabe na."
+                : "Font detection report — exact font name, language, script, coverage. Card-e tap korle detail khulbe.",
+                13, MUTED, false));
         LinearLayout list = new LinearLayout(this);
         list.setOrientation(LinearLayout.VERTICAL);
         list.setPadding(0, dp(10), 0, 0);
@@ -691,6 +853,10 @@ public final class MainActivity extends Activity {
 
     private ScrollView buildHelpSection() {
         ScrollView sv = new ScrollView(this);
+        LinearLayout col = new LinearLayout(this);
+        col.setOrientation(LinearLayout.VERTICAL);
+        col.setPadding(dp(20), dp(14), dp(20), dp(120));
+        col.addView(label("Help", 32, TEXT, true));
         TextView t = label(
                 "Kivabe kaj kore\n\n"
                 + "1. Open PDF ba Sample PDF diye shuru korun.\n"
@@ -705,7 +871,22 @@ public final class MainActivity extends Activity {
                 + "• Standard match — system font pawa jayni, PDF-er standard Times/Helvetica/Courier use hoyeche.\n\n"
                 + "Add text mode-e page-er jekono jaygay tap kore notun text bosano jay. "
                 + "Pinch kore zoom, double-tap-e zoom reset.\n\n"
-                + "Honest limits (v2)\n\n"
+                + "Font detection (v2.1)\n\n"
+                + "• Exact name — PDF-er vitore font-er ashol naam (BaseFont) theke. "
+                + "Subset tag (ABCDEF+) baad diye family + style (Bold/Italic/weight) alada kore dekhay.\n"
+                + "• Alias — ArialMT er moto naam ke canonical Arial hishebe chine.\n"
+                + "• Likely match (fingerprint) — font-er naam lukano/generic hole metric "
+                + "fingerprint diye shobcheye kachakachi font guess kore, confidence % shoho. "
+                + "Eta exact na, tai alada badge-e dekhay.\n"
+                + "• Language detection — Bangla, English, Hindi, Arabic/Urdu, Tamil shoho "
+                + "30+ script chine. Chhoto text-e confidence kom thakbe, seta honest vabe dekhay.\n"
+                + "• Bijoy legacy — SutonnyMJ/Bijoy font-er text Unicode na, tai garbled dekhaleo "
+                + "app bole dibe eta Bangla (Bijoy legacy encoding).\n"
+                + "• Coverage — font-e koyta character ache; edit panel-e live warning ashbe "
+                + "jodi typed character subset-e na thake (tokhon Matched font use hobe).\n\n"
+                + "Preview ekhon WYSIWYG: Apply korlei real edited PDF render hoy, "
+                + "tai purono + notun lekha overlap hobe na — Save-e ja paben preview-teo tai.\n\n"
+                + "Honest limits (v2.1)\n\n"
                 + "• Scanned/photo PDF-e extractable text thake na, tai edit mode-e block ashbe na. "
                 + "Add text overlay tokhono kaj korbe. OCR v1-e nai.\n"
                 + "• Password-protected PDF khula jabe na.\n"
@@ -717,15 +898,17 @@ public final class MainActivity extends Activity {
                 + "• Matched font use hole phone-er system font file-ti PDF-e embed hoy, "
                 + "tai file size kichuta barte pare.\n"
                 + "• Edit save korar age preview-te dekhabe; final result Save As kore khule verify korun.\n\n"
-                + "Engine stack (v2.0.0)\n\n"
-                + "• Rust core — PDF text/font extraction ar font-preserving edit engine.\n"
+                + "Engine stack (v2.1.0)\n\n"
+                + "• Rust core — PDF extraction, all-language exact font detection, "
+                + "font-preserving in-place edit engine.\n"
                 + "• C++ — JNI bridge ar page bitmap theke background/text color analysis.\n"
                 + "• Java shell — shudhu UI, file picker ar page preview.\n"
                 + "Native version: " + nativeVersion() + "\n",
-                14, TEXT, false);
-        t.setPadding(dp(16), dp(14), dp(16), dp(24));
-        t.setLineSpacing(dp(3), 1f);
-        sv.addView(t);
+                14.5f, TEXT, false);
+        t.setPadding(0, dp(10), 0, 0);
+        t.setLineSpacing(dp(4), 1f);
+        col.addView(t);
+        sv.addView(col);
         return sv;
     }
 
@@ -801,6 +984,8 @@ public final class MainActivity extends Activity {
                     setLoading(false);
                     if (welcomeCard != null) welcomeCard.setVisibility(View.GONE);
                     closeDoc();
+                    previewGeneration++;
+                    originalFile = cache;
                     engine = eng;
                     docName = name;
                     currentPage = 0;
@@ -871,16 +1056,25 @@ public final class MainActivity extends Activity {
     }
 
     private void renderCurrentPage() {
+        renderCurrentPage(false);
+    }
+
+    /** preserveTransform: WYSIWYG preview swap — keep zoom/pan, crossfade. */
+    private void renderCurrentPage(boolean preserveTransform) {
         if (engine == null || renderer == null) {
-            pageLabel.setText("Page – / –");
+            pageLabel.setText("– / –");
             return;
         }
         pageLabel.setText((currentPage + 1) + " / " + engine.pageCount());
         final int page = currentPage;
         Bitmap cached = pageCache.get(page);
         if (cached != null) {
-            pageView.setPage(cached, engine.pageWidth(page), engine.pageHeight(page),
-                    engine.blocks(page), editsForPage(page));
+            if (preserveTransform) {
+                pageView.swapBitmap(cached, editsForPage(page));
+            } else {
+                pageView.setPage(cached, engine.pageWidth(page), engine.pageHeight(page),
+                        engine.blocks(page), editsForPage(page));
+            }
             syncModeButtons();
             prefetchNeighbors(page);
             return;
@@ -916,7 +1110,11 @@ public final class MainActivity extends Activity {
                             page - 1, page, page + 1));
                 }
                 if (engine == null || page != currentPage) return;
-                pageView.setPage(result, pw, ph, engine.blocks(page), editsForPage(page));
+                if (preserveTransform) {
+                    pageView.swapBitmap(result, editsForPage(page));
+                } else {
+                    pageView.setPage(result, pw, ph, engine.blocks(page), editsForPage(page));
+                }
                 syncModeButtons();
                 prefetchNeighbors(page);
             });
@@ -983,7 +1181,10 @@ public final class MainActivity extends Activity {
             panelColorAuto = false;
             panelColor = Color.BLACK;
             panelTitle.setText("Add text — page " + (currentPage + 1));
-            panelFontInfo.setText("Style select korun, text likhe Apply korun");
+            panelLangChip.setVisibility(View.GONE);
+            panelCoverage.setText("");
+            panelFontInfo.setText("Style select korun, text likhe Apply korun. "
+                    + "Language onujayi matched system font auto bosbe.");
             panelText.setText("");
             styleRow.setVisibility(View.VISIBLE);
             deleteBtn.setVisibility(View.GONE);
@@ -1042,11 +1243,31 @@ public final class MainActivity extends Activity {
         }
 
         panelTitle.setText("Edit text — page " + (b.page + 1));
-        panelFontInfo.setText("Font: " + prettyFontName(b.fontName)
-                + "  •  " + PdfEngine.kindLabel(b.kind)
+        String langChip = (b.languageNative == null || b.languageNative.isEmpty()
+                ? "" : b.languageNative + " · ")
+                + (b.language == null || b.language.isEmpty() ? "Language?" : b.language)
+                + (b.script == null || b.script.isEmpty() ? "" : " · " + b.script + " script")
+                + (b.secondaryScript == null || b.secondaryScript.isEmpty()
+                        ? "" : " + " + b.secondaryScript)
+                + ("low".equals(b.languageConfidence) ? " (confidence kom)" : "");
+        panelLangChip.setText(langChip);
+        panelLangChip.setVisibility(View.VISIBLE);
+        String exactName = b.fontExactName == null || b.fontExactName.isEmpty()
+                ? prettyFontName(b.fontName) : b.fontExactName;
+        String confLabel;
+        switch (b.fontConfidenceKind == null ? "" : b.fontConfidenceKind) {
+            case "exact-name": confLabel = "Exact name"; break;
+            case "alias": confLabel = "Alias match"; break;
+            case "fingerprint": confLabel = "Likely match (fingerprint)"; break;
+            default: confLabel = "Name unknown"; break;
+        }
+        panelFontInfo.setText("Font: " + exactName
                 + (b.bold ? " Bold" : "") + (b.italic ? " Italic" : "")
+                + "  •  " + confLabel
                 + "  •  " + trimNum(b.fontSize) + " pt"
-                + (PdfEngine.isSubsetName(b.fontName) ? "  •  subset" : ""));
+                + (b.subset ? "  •  subset" : "  •  full")
+                + (b.legacyLabel == null || b.legacyLabel.isEmpty()
+                        ? "" : "\n" + b.legacyLabel));
         panelWarn.setText("In-place edit: original operator tai bodlabe, "
                 + "pichone kono background box bosbe na — background jemon ache temon-i thakbe."
                 + (b.inForm ? " (Text-ti Form XObject-er vitore; shekhanei edit hobe.)" : ""));
@@ -1092,9 +1313,24 @@ public final class MainActivity extends Activity {
         int tier = PdfEngine.previewTier(pendingBlock, text, kind, panelBold, panelItalic);
         String labelText;
         int color;
-        if (tier == PdfEngine.TIER_EXACT) { labelText = "Exact font"; color = 0xFF047857; }
-        else if (tier == PdfEngine.TIER_MATCHED) { labelText = "Matched font"; color = 0xFFB45309; }
-        else { labelText = "Standard match"; color = 0xFF6B7280; }
+        if (tier == PdfEngine.TIER_EXACT) { labelText = "Exact font"; color = TEAL; }
+        else if (tier == PdfEngine.TIER_MATCHED) { labelText = "Matched font"; color = 0xFFFF9F0A; }
+        else { labelText = "Standard match"; color = 0xFF8E8E93; }
+        // Live coverage feedback while typing.
+        if (pendingBlock != null && panelCoverage != null) {
+            String missing = PdfEngine.missingChars(pendingBlock, text);
+            if (pendingBlock.glyphCount > 0) {
+                panelCoverage.setText("Ei font-e " + pendingBlock.glyphCount
+                        + "-ta character ache"
+                        + (missing.isEmpty()
+                                ? " · shob typed character ache — Exact hobe"
+                                : " · \u201C" + missing + "\u201D nai — Matched font use hobe"));
+                panelCoverage.setTextColor(missing.isEmpty() ? MUTED
+                        : (darkTheme ? 0xFFFF9F0A : 0xFFB25000));
+            } else {
+                panelCoverage.setText("");
+            }
+        }
         panelBadge.setText(labelText);
         panelBadge.setBackground(rounded(color, 999));
         panelBadge.setCompoundDrawables(icon(
@@ -1105,10 +1341,10 @@ public final class MainActivity extends Activity {
 
     private void showPanel() {
         panel.setVisibility(View.VISIBLE);
-        panel.setTranslationY(dp(36));
+        panel.setTranslationY(dp(60));
         panel.setAlpha(0f);
-        panel.animate().translationY(0f).alpha(1f).setDuration(230)
-                .setInterpolator(new android.view.animation.DecelerateInterpolator())
+        panel.animate().translationY(0f).alpha(1f).setDuration(340)
+                .setInterpolator(new OvershootInterpolator(0.85f))
                 .start();
     }
 
@@ -1169,10 +1405,12 @@ public final class MainActivity extends Activity {
         } else {
             return;
         }
+        if (pendingBlock != null) e.script = pendingBlock.script;
         edits.add(e);
         afterEditsChanged();
         hidePanel();
-        toast("Edit added (" + e.tierLabel() + ") — Save As kore final PDF banan");
+        pageView.performHapticFeedback(HapticFeedbackConstants.CONTEXT_CLICK);
+        toast("Edit applied (" + e.tierLabel() + ") — preview-te real result dekhun");
     }
 
     private void deletePanel() {
@@ -1204,7 +1442,7 @@ public final class MainActivity extends Activity {
         edits.add(e);
         afterEditsChanged();
         hidePanel();
-        toast("Text delete queued — Save As korun");
+        toast("Text deleted — preview-te real result dekhun");
     }
 
     private void removeEditForBlock(PdfEngine.TextBlock b) {
@@ -1229,9 +1467,68 @@ public final class MainActivity extends Activity {
     }
 
     private void afterEditsChanged() {
+        // Outline only until the WYSIWYG preview lands — typed/edited
+        // text is NEVER drawn over the original glyphs (overlap fix).
         pageView.setEdits(editsForPage(currentPage));
         editsTabBtn.setText(edits.isEmpty() ? "Edits" : "Edits (" + edits.size() + ")");
         refreshEditsSection();
+        schedulePreviewRegen();
+    }
+
+    /**
+     * True WYSIWYG preview: run Rust apply on the original with the
+     * current edits, render pages from THAT preview PDF. The preview
+     * shows exactly what Save will produce — only new text, no old
+     * text, no box, no overlap. Debounced, background thread, zoom/pan
+     * preserved, bitmap crossfaded. On failure: keep original bitmap
+     * with outlines + a small warning (never garbled overlay).
+     */
+    private void schedulePreviewRegen() {
+        if (engine == null || originalFile == null) return;
+        final int generation = ++previewGeneration;
+        final java.util.List<PdfEngine.Edit> snapshot = new ArrayList<>(edits);
+        final PdfEngine eng = engine;
+        previewHandler.removeCallbacksAndMessages(null);
+        previewHandler.postDelayed(() -> previewExecutor.execute(() -> {
+            try {
+                File target;
+                if (snapshot.isEmpty()) {
+                    target = originalFile;
+                } else {
+                    target = new File(getCacheDir(), "preview.pdf");
+                    try (OutputStream os = new FileOutputStream(target)) {
+                        eng.saveWithEdits(snapshot, os);
+                    }
+                }
+                ParcelFileDescriptor fd = ParcelFileDescriptor.open(
+                        target, ParcelFileDescriptor.MODE_READ_ONLY);
+                PdfRenderer newRenderer = new PdfRenderer(fd);
+                runOnUiThread(() -> {
+                    if (generation != previewGeneration || engine != eng) {
+                        try { newRenderer.close(); fd.close(); } catch (Exception ignored) { }
+                        return;
+                    }
+                    synchronized (MainActivity.this) {
+                        if (renderer != null) renderer.close();
+                        if (rendererFd != null) {
+                            try { rendererFd.close(); } catch (Exception ignored) { }
+                        }
+                        renderer = newRenderer;
+                        rendererFd = fd;
+                    }
+                    pageCache.clear();
+                    banner.setVisibility(View.GONE);
+                    renderCurrentPage(true);
+                    refreshEditsSection();
+                });
+            } catch (Exception e) {
+                runOnUiThread(() -> {
+                    if (generation != previewGeneration) return;
+                    showBanner("Preview update hoyni (" + e.getMessage()
+                            + ") — outline dekhacche, Save-e result thik thakbe.");
+                });
+            }
+        }), 200);
     }
 
     // ------------------------------------------------------------------
@@ -1287,7 +1584,7 @@ public final class MainActivity extends Activity {
             final PdfEngine.Edit e = edits.get(i);
             LinearLayout card = new LinearLayout(this);
             card.setOrientation(LinearLayout.VERTICAL);
-            card.setBackground(rounded(CARD, 12));
+            card.setBackground(rounded(CARD, 20));
             card.setPadding(dp(12), dp(10), dp(12), dp(10));
             LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
@@ -1298,10 +1595,10 @@ public final class MainActivity extends Activity {
             if (e.type == PdfEngine.Edit.ADD) title = "Page " + (e.page + 1) + " • Added text";
             else if (e.type == PdfEngine.Edit.DELETE) title = "Page " + (e.page + 1) + " • Deleted";
             else title = "Page " + (e.page + 1) + " • Edited";
-            TextView cardTitle = label(title + "   [" + e.tierLabel() + "]", 13, TEAL, true);
+            TextView cardTitle = label(title + "   [" + e.tierLabel() + "]", 13, ACCENT, true);
             cardTitle.setCompoundDrawables(icon(
                     e.tier == PdfEngine.TIER_EXACT ? R.drawable.ic_check : R.drawable.ic_swap,
-                    TEAL, 16), null, null, null);
+                    ACCENT, 16), null, null, null);
             cardTitle.setCompoundDrawablePadding(dp(6));
             card.addView(cardTitle);
             if (!e.oldText.isEmpty()) {
@@ -1312,7 +1609,7 @@ public final class MainActivity extends Activity {
             }
             card.addView(label("Font: " + prettyFontName(e.fontName)
                     + " • " + trimNum(e.fontSize) + " pt"
-                    + " • in-place, no background box",
+                    + " • in-place, WYSIWYG preview",
                     12, MUTED, false));
             Button remove = pillIcon("Remove this edit", R.drawable.ic_trash, false);
             remove.setOnClickListener(v -> {
@@ -1327,38 +1624,155 @@ public final class MainActivity extends Activity {
         editsList.addView(save);
     }
 
+    private TextView chip(String text, int color) {
+        TextView t = label(text, 12.5f, color, true);
+        t.setPadding(dp(11), dp(5), dp(11), dp(5));
+        t.setBackground(rounded(darkTheme ? 0x2E0A84FF : 0x1A007AFF, 999));
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.setMargins(0, 0, dp(7), dp(7));
+        t.setLayoutParams(lp);
+        return t;
+    }
+
+    private static String joinList(java.util.List<String> items, String sep) {
+        StringBuilder sb = new StringBuilder();
+        for (String item : items) {
+            if (sb.length() > 0) sb.append(sep);
+            sb.append(item);
+        }
+        return sb.toString();
+    }
+
     private void refreshFontsSection() {
         if (fontsList == null) return;
         fontsList.removeAllViews();
         if (engine == null) {
-            fontsList.addView(label("Age ekta PDF khulun — font list ekhane ashbe.",
-                    13.5f, MUTED, false));
+            fontsList.addView(label("Age ekta PDF khulun — font detection report ekhane ashbe.",
+                    14, MUTED, false));
             return;
         }
+        // Summary header: document languages + font count
+        LinearLayout summary = new LinearLayout(this);
+        summary.setOrientation(LinearLayout.VERTICAL);
+        summary.setBackground(rounded(CARD, 20));
+        summary.setPadding(dp(16), dp(14), dp(16), dp(10));
+        LinearLayout.LayoutParams sumLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        sumLp.setMargins(0, 0, 0, dp(14));
+        summary.setLayoutParams(sumLp);
+        summary.addView(label("Document languages", 15, TEXT, true));
+        LinearLayout chipRow = new LinearLayout(this);
+        chipRow.setOrientation(LinearLayout.HORIZONTAL);
+        HorizontalScrollView chipScroll = new HorizontalScrollView(this);
+        chipScroll.setHorizontalScrollBarEnabled(false);
+        for (PdfEngine.LangShare share : engine.languages()) {
+            chipRow.addView(chip(share.nativeName + " " + share.language
+                    + "  " + Math.round(share.percent) + "%", ACCENT));
+        }
+        if (engine.languages().isEmpty()) {
+            chipRow.addView(chip("Kono text language detect hoyni", MUTED));
+        }
+        chipScroll.addView(chipRow);
+        summary.addView(chipScroll);
+        summary.addView(label(engine.listFonts().size() + " font detect hoyeche"
+                + "  •  " + engine.totalBlocks() + " text block"
+                + "  •  " + engine.pageCount() + " page", 12.5f, MUTED, false));
+        fontsList.addView(summary);
+
         List<PdfEngine.FontInfo> fonts = engine.listFonts();
         if (fonts.isEmpty()) {
-            fontsList.addView(label("Kono font pawa jayni — scanned/image PDF hote pare.",
-                    13.5f, MUTED, false));
+            fontsList.addView(label("Kono font pawa jayni — scanned/image PDF hote pare. "
+                    + "OCR chara detection shombhob na.", 14, MUTED, false));
             return;
         }
         for (PdfEngine.FontInfo f : fonts) {
             LinearLayout card = new LinearLayout(this);
             card.setOrientation(LinearLayout.VERTICAL);
-            card.setBackground(rounded(CARD, 12));
-            card.setPadding(dp(12), dp(10), dp(12), dp(10));
+            card.setBackground(rounded(CARD, 20));
+            card.setPadding(dp(16), dp(13), dp(16), dp(13));
             LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
             lp.setMargins(0, 0, 0, dp(10));
             card.setLayoutParams(lp);
-            TextView fontTitle = label(prettyFontName(f.name), 15, TEXT, true);
-            fontTitle.setCompoundDrawables(icon(R.drawable.ic_fonts, TEAL, 18), null, null, null);
+
+            LinearLayout titleRow = new LinearLayout(this);
+            titleRow.setOrientation(LinearLayout.HORIZONTAL);
+            titleRow.setGravity(Gravity.CENTER_VERTICAL);
+            TextView fontTitle = label(f.exactName, 17, TEXT, true);
+            fontTitle.setCompoundDrawables(icon(R.drawable.ic_fonts, ACCENT, 19), null, null, null);
             fontTitle.setCompoundDrawablePadding(dp(8));
-            card.addView(fontTitle);
-            card.addView(label("Type: " + f.type
-                    + "  •  " + (f.embedded ? "Embedded" : "Not embedded")
-                    + (f.subset ? "  •  Subset (notun letter nao thakte pare)" : "  •  Full")
-                    + "  •  " + f.pages + " page-e ache",
+            fontTitle.setLayoutParams(new LinearLayout.LayoutParams(0,
+                    ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+            titleRow.addView(fontTitle);
+            ImageView chevron = new ImageView(this);
+            chevron.setImageDrawable(icon(R.drawable.ic_chev_right, MUTED, 18));
+            titleRow.addView(chevron);
+            card.addView(titleRow);
+
+            // Confidence badge: exact vs fingerprint, never conflated.
+            String badgeText;
+            int badgeColor;
+            switch (f.confidenceKind) {
+                case "exact-name":
+                    badgeText = "Exact name"; badgeColor = TEAL; break;
+                case "alias":
+                    badgeText = "Alias match"; badgeColor = ACCENT; break;
+                case "fingerprint":
+                    badgeText = "Likely match (fingerprint) " + f.confidencePercent + "%";
+                    badgeColor = 0xFFFF9F0A; break;
+                default:
+                    badgeText = "Name unknown"; badgeColor = MUTED; break;
+            }
+            TextView badge = chip(badgeText, badgeColor);
+            LinearLayout badgeRow = new LinearLayout(this);
+            badgeRow.addView(badge);
+            if (!f.legacyLabel.isEmpty()) {
+                badgeRow.addView(chip(f.legacyLabel, 0xFFFF9F0A));
+            }
+            card.addView(badgeRow);
+
+            card.addView(label(f.style + "  •  weight " + f.weight
+                    + "  •  " + f.category
+                    + "  •  " + joinList(f.scripts, ", ")
+                    + "  •  " + joinList(f.languages, ", "), 13, MUTED, false));
+            card.addView(label((f.embedded ? f.embeddedKind : "Not embedded")
+                    + (f.subset ? "  •  Subset" : "  •  Full")
+                    + "  •  " + f.encoding
+                    + "  •  " + f.glyphCount + " character"
+                    + "  •  page " + f.usedOnPages.toString().replaceAll("[\[\]]", ""),
                     12.5f, MUTED, false));
+            if (!f.coverageSample.isEmpty()) {
+                TextView sample = label(f.coverageSample, 15, TEXT, false);
+                sample.setPadding(0, dp(6), 0, 0);
+                card.addView(sample);
+            }
+
+            // Tap card -> detail expansion (raw BaseFont + metrics)
+            LinearLayout detail = new LinearLayout(this);
+            detail.setOrientation(LinearLayout.VERTICAL);
+            detail.setVisibility(View.GONE);
+            View sep = new View(this);
+            sep.setBackgroundColor(BORDER);
+            LinearLayout.LayoutParams sepLp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, Math.max(1, dp(1)));
+            sepLp.setMargins(0, dp(10), 0, dp(10));
+            sep.setLayoutParams(sepLp);
+            detail.addView(sep);
+            detail.addView(label("Raw BaseFont: " + f.name, 12.5f, MUTED, false));
+            detail.addView(label("Family: " + f.family + "  •  Type: " + f.type
+                    + "  •  ToUnicode: " + (f.toUnicode ? "ache" : "nai"), 12.5f, MUTED, false));
+            detail.addView(label("Coverage scripts: " + joinList(f.coverageScripts, ", "),
+                    12.5f, MUTED, false));
+            detail.addView(label(f.metrics, 11.5f, MUTED, false));
+            card.addView(detail);
+            card.setOnClickListener(v -> {
+                boolean show = detail.getVisibility() != View.VISIBLE;
+                detail.setVisibility(show ? View.VISIBLE : View.GONE);
+                chevron.animate().rotation(show ? 90f : 0f).setDuration(200).start();
+                v.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP);
+            });
+            pressFeedback(card);
             fontsList.addView(card);
         }
     }
