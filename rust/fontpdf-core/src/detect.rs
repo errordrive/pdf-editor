@@ -400,8 +400,16 @@ pub fn parse_base_font(raw: &str) -> ParsedFontName {
         && bytes[..6].iter().all(|c| c.is_ascii_uppercase());
     let stripped = if subset { raw[7..].to_string() } else { raw.to_string() };
 
-    // Normalise separators, then camel-split each token.
-    let cleaned = stripped.replace([',', '-', '_'], " ");
+    // Normalise separators, then camel-split each token. Compound
+    // style words are protected first so SemiBold stays one token.
+    let protected = stripped
+        .replace("SemiBold", "Semibold")
+        .replace("DemiBold", "Demibold")
+        .replace("ExtraBold", "Extrabold")
+        .replace("UltraBold", "Ultrabold")
+        .replace("ExtraLight", "Extralight")
+        .replace("UltraLight", "Ultralight");
+    let cleaned = protected.replace([',', '-', '_'], " ");
     let mut tokens: Vec<String> = Vec::new();
     for tok in cleaned.split_whitespace() {
         for part in split_camel(tok).split_whitespace() {
@@ -718,6 +726,17 @@ fn known_match(norm_family: &str) -> Option<&'static KnownFont> {
     best.map(|(f, _)| f)
 }
 
+/// Foundry/format suffixes (ArialMT, TimesNewRomanPS) mark an alias name.
+fn has_foundry_suffix(stripped: &str) -> bool {
+    let cleaned = stripped.replace([',', '-', '_'], " ");
+    cleaned.split_whitespace().any(|tok| {
+        split_camel(tok).split_whitespace().any(|part| {
+            matches!(part.to_lowercase().as_str(),
+                     "mt" | "ps" | "std" | "pro" | "lt" | "com")
+        })
+    })
+}
+
 fn category_hint(family: &str, serif_flag: bool) -> &'static str {
     let n = normalize_key(family);
     if ["mono", "courier", "consolas", "menlo", "typewriter"].iter().any(|k| n.contains(k)) {
@@ -923,7 +942,7 @@ pub fn identify_font(
         }
     } else if let Some((canonical, category, scripts, languages)) = pattern_match(&norm) {
         identity.confidence_kind =
-            if normalize_key(&canonical) == normalize_key(&parsed.stripped) { "exact-name" } else { "alias" }.into();
+            if normalize_key(&canonical) == norm && !has_foundry_suffix(&parsed.stripped) { "exact-name" } else { "alias" }.into();
         identity.exact_name = canonical.clone();
         identity.family = canonical;
         identity.category = category.to_string();
@@ -931,7 +950,7 @@ pub fn identify_font(
         identity.languages = languages;
     } else if let Some(known) = known_match(&norm) {
         identity.confidence_kind =
-            if normalize_key(known.canonical) == normalize_key(&parsed.stripped) { "exact-name" } else { "alias" }.into();
+            if normalize_key(known.canonical) == norm && !has_foundry_suffix(&parsed.stripped) { "exact-name" } else { "alias" }.into();
         identity.exact_name = known.canonical.to_string();
         identity.family = known.canonical.to_string();
         identity.category = known.category.to_string();
