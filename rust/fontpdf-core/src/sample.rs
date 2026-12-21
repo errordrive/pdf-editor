@@ -50,6 +50,25 @@ pub fn make_sample(out_path: &str) -> Result<(), String> {
             fontembed::embed_ttf(&mut doc, &p, &chars)
         });
 
+    // Multilingual detection lines: embedded from system fonts when the
+    // device has them (Android does; CI host may not — lines are skipped
+    // then, sample generation never depends on /system/fonts).
+    let multi_lines: Vec<(&str, &str, &str)> = vec![
+        ("Hindi", "Devanagari", "\u{092E}\u{0947}\u{0930}\u{093E} \u{0928}\u{093E}\u{092E} \u{0928}\u{093E}\u{092F}\u{092E} \u{0939}\u{0948}"),
+        ("Arabic", "Arabic", "\u{0645}\u{0631}\u{062D}\u{0628}\u{0627} \u{0628}\u{0627}\u{0644}\u{0639}\u{0627}\u{0644}\u{0645}"),
+        ("Tamil", "Tamil", "\u{0BB5}\u{0BA3}\u{0B95}\u{0BCD}\u{0B95}\u{0BAE}\u{0BCD}"),
+    ];
+    let mut multi_embedded: Vec<(&str, &str, fontembed::EmbeddedFont)> = Vec::new();
+    for (label, script, text) in &multi_lines {
+        let chars: Vec<char> = text.chars().collect();
+        for path in fontembed::find_system_fonts_for_script(script, false, false, false) {
+            if let Some(embedded) = fontembed::embed_ttf(&mut doc, &path, &chars) {
+                multi_embedded.push((label, text, embedded));
+                break;
+            }
+        }
+    }
+
     let mut font_dict = Dictionary::new();
     font_dict.set("F1", Object::Reference(helv));
     font_dict.set("F2", Object::Reference(helv_b));
@@ -62,6 +81,10 @@ pub fn make_sample(out_path: &str) -> Result<(), String> {
     }
     if let Some(b) = &bangla {
         font_dict.set("F8", Object::Reference(b.font_id));
+    }
+    for (i, (_, _, embedded)) in multi_embedded.iter().enumerate() {
+        font_dict.set(format!("F{}", 9 + i).as_str(),
+                      Object::Reference(embedded.font_id));
     }
     let mut resources = Dictionary::new();
     resources.set("Font", Object::Dictionary(font_dict));
@@ -102,6 +125,21 @@ pub fn make_sample(out_path: &str) -> Result<(), String> {
                 "BT /F8 16 Tf 0.08 0.09 0.12 rg 1 0 0 1 56 {:.1} Tm <{}> Tj ET\n", y, hex));
             y -= 30.0;
         }
+    }
+    if !multi_embedded.is_empty() {
+        line(&mut c, "F2", 13.0, 56.0, y, "Language detection test lines:");
+        y -= 24.0;
+        for (i, (label, text, embedded)) in multi_embedded.iter().enumerate() {
+            if let Some(encoded) = embedded.encode(text) {
+                let hex: String = encoded.iter().map(|x| format!("{:02X}", x)).collect();
+                line(&mut c, "F1", 11.0, 56.0, y, &format!("{}:", label));
+                c.push_str(&format!(
+                    "BT /F{} 16 Tf 0.08 0.09 0.12 rg 1 0 0 1 130 {:.1} Tm <{}> Tj ET\n",
+                    9 + i, y, hex));
+                y -= 28.0;
+            }
+        }
+        y -= 6.0;
     }
     line(&mut c, "F6", 11.0, 56.0, y, "Badge guide: Exact font = original font reused.");
     y -= 18.0;
