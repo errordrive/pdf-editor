@@ -5,6 +5,7 @@
 //! Exposed to the C++ JNI bridge through a small C ABI returning JSON.
 
 pub mod apply;
+pub mod detect;
 pub mod encoding;
 pub mod extract;
 pub mod fontembed;
@@ -16,7 +17,7 @@ use std::ffi::{CStr, CString};
 use std::os::raw::c_char;
 use std::panic;
 
-pub const VERSION: &str = "fontpdf-core 2.0.0 (Rust)";
+pub const VERSION: &str = "fontpdf-core 2.1.0 (Rust)";
 
 fn json_string<T: serde::Serialize>(value: &T) -> *mut c_char {
     let s = serde_json::to_string(value)
@@ -168,6 +169,7 @@ mod tests {
             raw_font_size: block.raw_font_size,
             orig_tz: block.orig_tz,
             orig_color: 0xFF000000u32 as i32 as i64,
+            script: String::new(),
         };
         let applied = apply::apply_edits(&path, &out_path, &[edit]);
         assert!(applied.ok, "apply failed: {:?}", applied.error);
@@ -215,6 +217,7 @@ mod tests {
             raw_font_size: block.raw_font_size,
             orig_tz: block.orig_tz,
             orig_color: 0xFF000000u32 as i32 as i64,
+            script: String::new(),
         };
         let applied = apply::apply_edits(&path, &out_path, &[edit]);
         assert!(applied.ok, "apply failed: {:?}", applied.error);
@@ -328,6 +331,7 @@ mod tests {
             raw_font_size: block.raw_font_size,
             orig_tz: block.orig_tz,
             orig_color: 0xFFFFFFFFu32 as i32 as i64,
+            script: String::new(),
         };
         let applied = apply::apply_edits(&path, &out_path, &[edit]);
         assert!(applied.ok, "apply failed: {:?}", applied.error);
@@ -385,6 +389,7 @@ mod tests {
             raw_font_size: block.raw_font_size,
             orig_tz: block.orig_tz,
             orig_color: 0,
+            script: String::new(),
         };
         let applied = apply::apply_edits(&path, &out_path, &[edit]);
         assert!(applied.ok, "delete failed: {:?}", applied.error);
@@ -416,8 +421,33 @@ mod tests {
             fit_width: false, text_color: 0, bg_color: 0,
             locations: vec![], orig_font_size: 12.0, raw_font_size: 12.0,
             orig_tz: 100.0, orig_color: 0,
+            script: String::new(),
         };
         let applied = apply::apply_edits(&path, &out_path, &[edit]);
         assert!(!applied.ok, "must refuse instead of painting a background box");
+    }
+
+    #[test]
+    fn detection_report_on_sample() {
+        let path = temp_path("sample-detect.pdf");
+        sample::make_sample(&path).expect("sample");
+        let out = extract::extract_document(&path);
+        assert!(out.ok, "extract failed: {:?}", out.error);
+        // English detected at document level.
+        assert!(out.languages.iter().any(|l| l.language == "English"),
+                "languages: {:?}", out.languages.iter().map(|l| &l.language).collect::<Vec<_>>());
+        // Helvetica identified exactly with coverage + encoding info.
+        let helv = out.fonts.iter().find(|f| f.exact_name == "Helvetica")
+            .expect("Helvetica detection");
+        assert_eq!(helv.confidence_kind, "exact-name");
+        assert!(helv.glyph_count > 50, "glyphs {}", helv.glyph_count);
+        assert!(!helv.encoding.is_empty());
+        assert!(helv.scripts.contains(&"Latin".to_string()));
+        assert!(!helv.used_on_pages.is_empty());
+        // Blocks carry script/language/exact font.
+        let name = find_block(&out, "Nayem Hossain").expect("name block");
+        assert_eq!(name.script, "Latin");
+        assert_eq!(name.font_exact_name, "Helvetica");
+        assert!(!name.coverage_chars.is_empty());
     }
 }
