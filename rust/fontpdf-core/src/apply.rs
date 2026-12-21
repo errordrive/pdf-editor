@@ -406,7 +406,7 @@ pub fn apply_edits(in_path: &str, out_path: &str, edits: &[EditIn]) -> ApplyOut 
         stream.set_content(encoded);
         stream.dict.remove(b"Filter");
         stream.dict.remove(b"DecodeParms");
-        let _ = stream.compress();
+        crate::pdfutil::compress_if_large(stream);
     }
 
     // ---- Append add-text streams ----
