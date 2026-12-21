@@ -57,6 +57,18 @@ public final class PdfEngine {
         public float rawFontSize;
         public float origTz = 100f;
         public boolean inForm;
+        // v2.1 detection
+        public String script = "";
+        public String secondaryScript = "";
+        public float scriptPercent;
+        public String language = "";
+        public String languageNative = "";
+        public String languageConfidence = "";
+        public String fontExactName = "";
+        public String fontConfidenceKind = "";
+        public String legacyLabel = "";
+        public String coverageChars = "";
+        public int glyphCount;
 
         public float topFromTop(float pageHeight) {
             return pageHeight - baselineY - height * 0.85f;
@@ -93,6 +105,7 @@ public final class PdfEngine {
         public float rawFontSize;
         public float origTz = 100f;
         public int origColor = Color.BLACK;
+        public String script = "";
 
         public String tierLabel() {
             if (tier == TIER_EXACT) return "Exact font";
@@ -107,6 +120,33 @@ public final class PdfEngine {
         public boolean embedded;
         public boolean subset;
         public int pages;
+        // v2.1 exact font detection report
+        public String exactName = "";
+        public String family = "";
+        public String style = "";
+        public int weight = 400;
+        public String category = "";
+        public java.util.List<String> scripts = new ArrayList<>();
+        public java.util.List<String> languages = new ArrayList<>();
+        public String confidenceKind = "";
+        public int confidencePercent;
+        public String legacyLabel = "";
+        public String encoding = "";
+        public String embeddedKind = "";
+        public boolean toUnicode;
+        public int glyphCount;
+        public java.util.List<String> coverageScripts = new ArrayList<>();
+        public String coverageSample = "";
+        public java.util.List<Integer> usedOnPages = new ArrayList<>();
+        public String metrics = "";
+    }
+
+    public static final class LangShare {
+        public String language = "";
+        public String nativeName = "";
+        public String script = "";
+        public float percent;
+        public int blocks;
     }
 
     public static class EncryptedException extends IOException {
@@ -117,6 +157,7 @@ public final class PdfEngine {
     private final List<List<TextBlock>> blocksByPage = new ArrayList<>();
     private final List<float[]> pageSizes = new ArrayList<>();
     private final List<FontInfo> fonts = new ArrayList<>();
+    private final List<LangShare> languages = new ArrayList<>();
     private final boolean encrypted;
     private int totalBlocks;
 
@@ -155,6 +196,17 @@ public final class PdfEngine {
                     block.rawFontSize = (float) b.optDouble("rawFontSize", block.fontSize);
                     block.origTz = (float) b.optDouble("origTz", 100);
                     block.inForm = b.optBoolean("inForm", false);
+                    block.script = b.optString("script", "");
+                    block.secondaryScript = b.optString("secondaryScript", "");
+                    block.scriptPercent = (float) b.optDouble("scriptPercent", 0);
+                    block.language = b.optString("language", "");
+                    block.languageNative = b.optString("languageNative", "");
+                    block.languageConfidence = b.optString("languageConfidence", "");
+                    block.fontExactName = b.optString("fontExactName", "");
+                    block.fontConfidenceKind = b.optString("fontConfidenceKind", "");
+                    block.legacyLabel = b.optString("legacyLabel", "");
+                    block.coverageChars = b.optString("coverageChars", "");
+                    block.glyphCount = b.optInt("glyphCount", 0);
                     blocks.add(block);
                 }
             }
@@ -171,7 +223,41 @@ public final class PdfEngine {
                 info.embedded = f.optBoolean("embedded", false);
                 info.subset = f.optBoolean("subset", false);
                 info.pages = f.optInt("pages", 1);
+                info.exactName = f.optString("exactName", info.name);
+                info.family = f.optString("family", "");
+                info.style = f.optString("style", "");
+                info.weight = f.optInt("weight", 400);
+                info.category = f.optString("category", "");
+                info.scripts = stringList(f.optJSONArray("scripts"));
+                info.languages = stringList(f.optJSONArray("languages"));
+                info.confidenceKind = f.optString("confidenceKind", "");
+                info.confidencePercent = f.optInt("confidencePercent", 0);
+                info.legacyLabel = f.optString("legacyLabel", "");
+                info.encoding = f.optString("encoding", "");
+                info.embeddedKind = f.optString("embeddedKind", "");
+                info.toUnicode = f.optBoolean("toUnicode", false);
+                info.glyphCount = f.optInt("glyphCount", 0);
+                info.coverageScripts = stringList(f.optJSONArray("coverageScripts"));
+                info.coverageSample = f.optString("coverageSample", "");
+                JSONArray used = f.optJSONArray("usedOnPages");
+                if (used != null) {
+                    for (int j = 0; j < used.length(); j++) info.usedOnPages.add(used.optInt(j));
+                }
+                info.metrics = f.optString("metrics", "");
                 fonts.add(info);
+            }
+        }
+        JSONArray langArr = root.optJSONArray("languages");
+        if (langArr != null) {
+            for (int i = 0; i < langArr.length(); i++) {
+                JSONObject l = langArr.getJSONObject(i);
+                LangShare share = new LangShare();
+                share.language = l.optString("language", "");
+                share.nativeName = l.optString("nativeName", "");
+                share.script = l.optString("script", "");
+                share.percent = (float) l.optDouble("percent", 0);
+                share.blocks = l.optInt("blocks", 0);
+                languages.add(share);
             }
         }
     }
@@ -204,6 +290,15 @@ public final class PdfEngine {
     public int totalBlocks() { return totalBlocks; }
     public boolean isEncrypted() { return encrypted; }
     public List<FontInfo> listFonts() { return fonts; }
+    public List<LangShare> languages() { return languages; }
+
+    private static java.util.List<String> stringList(JSONArray arr) {
+        java.util.List<String> out = new ArrayList<>();
+        if (arr != null) {
+            for (int i = 0; i < arr.length(); i++) out.add(arr.optString(i, ""));
+        }
+        return out;
+    }
     public void close() { /* native state is per-call; nothing to release */ }
 
     // ------------------------------------------------------------------
@@ -279,6 +374,20 @@ public final class PdfEngine {
     public static int previewTier(TextBlock block, String newText,
                                   int kind, boolean bold, boolean italic) {
         if (block != null && newText != null && !newText.isEmpty()) {
+            // Coverage-aware: exact iff every typed char exists in the
+            // original font's coverage (from Rust detection).
+            if (block.coverageChars != null && !block.coverageChars.isEmpty()) {
+                boolean allCovered = true;
+                for (int i = 0; i < newText.length(); i++) {
+                    char c = newText.charAt(i);
+                    if (c != ' ' && block.coverageChars.indexOf(c) < 0) {
+                        allCovered = false;
+                        break;
+                    }
+                }
+                if (allCovered) return TIER_EXACT;
+                return TIER_MATCHED;
+            }
             if (!block.subset || !block.embedded) {
                 if (!hasBangla(newText) || block.kind == KIND_BANGLA || block.embedded) {
                     return TIER_EXACT;
@@ -297,6 +406,23 @@ public final class PdfEngine {
         }
         if (hasSystemFont(kind, bold)) return TIER_MATCHED;
         return TIER_STANDARD;
+    }
+
+    /** Characters in newText missing from the block font's coverage. */
+    public static String missingChars(TextBlock block, String newText) {
+        if (block == null || newText == null
+                || block.coverageChars == null || block.coverageChars.isEmpty()) {
+            return "";
+        }
+        StringBuilder missing = new StringBuilder();
+        for (int i = 0; i < newText.length(); i++) {
+            char c = newText.charAt(i);
+            if (c != ' ' && block.coverageChars.indexOf(c) < 0
+                    && missing.indexOf(String.valueOf(c)) < 0) {
+                missing.append(c);
+            }
+        }
+        return missing.toString();
     }
 
     // ------------------------------------------------------------------
@@ -332,6 +458,7 @@ public final class PdfEngine {
                 o.put("rawFontSize", e.rawFontSize);
                 o.put("origTz", e.origTz);
                 o.put("origColor", e.origColor);
+                o.put("script", e.script);
                 arr.put(o);
             }
             root.put("edits", arr);
