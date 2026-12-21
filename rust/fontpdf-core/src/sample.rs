@@ -109,7 +109,7 @@ pub fn make_sample(out_path: &str) -> Result<(), String> {
     c.push_str("0.96 0.25 0.37 rg 56 56 483 2 re f\n");
 
     let mut content_stream = Stream::new(Dictionary::new(), c.into_bytes());
-    let _ = content_stream.compress();
+    crate::pdfutil::compress_if_large(&mut content_stream);
     let content_id = doc.add_object(Object::Stream(content_stream));
 
     let mut page = Dictionary::new();
@@ -129,7 +129,7 @@ pub fn make_sample(out_path: &str) -> Result<(), String> {
     line(&mut c2, "F3", 13.0, 56.0, 738.0, "Multi-page editing works page by page.");
     line(&mut c2, "F1", 12.0, 56.0, 714.0, "Use Add Text mode to write anywhere on the page.");
     let mut content2 = Stream::new(Dictionary::new(), c2.into_bytes());
-    let _ = content2.compress();
+    crate::pdfutil::compress_if_large(&mut content2);
     let content2_id = doc.add_object(Object::Stream(content2));
     let mut page2 = Dictionary::new();
     page2.set("Type", Object::Name(b"Page".to_vec()));
