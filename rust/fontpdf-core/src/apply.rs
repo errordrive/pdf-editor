@@ -363,10 +363,7 @@ pub fn apply_edits(in_path: &str, out_path: &str, edits: &[EditIn]) -> ApplyOut 
             Some(Object::Stream(s)) => s,
             _ => return ApplyOut::err("Content stream object missing during rewrite"),
         };
-        let data = match stream.decompressed_content() {
-            Ok(d) => d,
-            Err(e) => return ApplyOut::err(format!("Content stream decode failed: {}", e)),
-        };
+        let data = stream_bytes(stream);
         let mut content = match Content::decode(&data) {
             Ok(c) => c,
             Err(e) => return ApplyOut::err(format!("Content parse failed: {}", e)),
