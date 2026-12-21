@@ -3,7 +3,7 @@
 Android PDF editor that edits existing text **while keeping the existing
 font**. Tap a line, change the text, save a new PDF — original file untouched.
 
-## Architecture (v2.0.0 — Rust + C++)
+## Architecture (v2.1.0 — Rust + C++, detection + iOS UI)
 
 ```
 ┌─────────────────────────────────────────────────────────────┐
@@ -55,31 +55,87 @@ Delete empties the operators. Add-text appends a fresh content stream
 background rect, the rect operators are byte-identical, old text is gone,
 and no new rect-fill operators exist.
 
-## UI
+## All-language exact font detection (v2.1, Rust `detect.rs`)
 
-Premium dark editor: 24 hand-drawn vector icons (one stroke family, zero
-emoji), slim app bar with save/share icon actions, floating page canvas
-(soft shadow, rounded corners, dotted workspace), icon tool bar with page
-pill + zoom-fit, selection outline with handles + font label chip, edit
-bottom sheet with drag handle, welcome empty state, icon bottom nav with
-accent pill indicator. Smoothness: page bitmaps cached (current ±1,
-rendered off the UI thread), pinch/pan transforms the cached bitmap with
-fling inertia and animated double-tap zoom, 180–240ms decelerate
-transitions, press-scale + ripple buttons, slim progress indicator for
-native work.
+- **Script classifier** (Unicode ranges): Bengali, Devanagari, Latin,
+  Arabic, Tamil, Telugu, Kannada, Malayalam, Gujarati, Gurmukhi, Odia,
+  Sinhala, Thai, Lao, Khmer, Myanmar, Hebrew, Greek, Cyrillic, Armenian,
+  Georgian, Ethiopic, Hangul, Hiragana, Katakana, Han, Tibetan,
+  Mongolian, Syriac, Thaana — mixed blocks report primary + secondary
+  script with percentages.
+- **Language guesser** with stopword/character heuristics and honest
+  high/medium/low confidence: Bengali vs Assamese, Hindi vs Marathi vs
+  Nepali vs Sanskrit, Arabic vs Urdu vs Persian, 12 Latin languages,
+  Russian vs Ukrainian vs Bulgarian, Chinese vs Japanese vs Korean, and
+  one language per remaining script. Short text never claims high
+  confidence.
+- **Exact font identification**: BaseFont parsing (subset tag stripped,
+  family/style/weight split, BoldMT/PS suffix cleanup), a known-font
+  database (Kalpurush, SutonnyMJ, Hind Siliguri, Mangal, Kruti Dev,
+  Amiri, Jameel Noori Nastaleeq, Arial, Times New Roman, Roboto, …) plus
+  `NotoSans<Script>` / `NotoSerif<Script>` / `Tiro<Script>` pattern
+  rules for every script. FontDescriptor metrics (Flags, BBox,
+  ItalicAngle, Ascent/Descent/CapHeight/XHeight/StemV), encoding,
+  embedded kind (TrueType/OpenType-CFF/Type1/none), subset vs full,
+  glyph coverage count + coverage scripts are reported per font.
+- **Fingerprint fallback**: when the font name is generic/obfuscated
+  (F1, Custom, hex), a metric profile (avg/probe widths, cap/x-height,
+  StemV, serif flag) is matched against ~16 reference fonts and shown
+  as **"Likely match (fingerprint) NN%"** — never presented as exact.
+  Exact-name, alias, fingerprint and unknown are distinct badges.
+- **Legacy encodings**: SutonnyMJ/Bijoy text is flagged
+  "Bangla (Bijoy legacy encoding)" (likewise Kruti Dev Hindi legacy),
+  so garbled-looking text is explained instead of mis-detected.
+- **Per-script matched fonts**: Rust scans `/system/fonts` and picks the
+  right family per script (Hindi → Noto Sans Devanagari, Arabic → Noto
+  Naskh, Tamil → Noto Sans Tamil, …) with weight/style preference.
+  Non-Latin text with no usable system font is refused with a clear
+  message instead of being garbled.
+- Edit panel shows a language chip (e.g. "বাংলা · Bengali"), exact font
+  name + confidence kind, glyph coverage count, and a live warning
+  while typing if a character is missing from the subset.
+
+## WYSIWYG preview (overlap fix)
+
+After Apply/Delete/Undo/Add, the app runs the Rust apply on the
+original with the current edits and renders pages from that preview
+PDF — the preview is exactly what Save will produce. Edited text is
+never drawn over the original glyphs (the v2.0 overlap bug), and while
+typing only the selection outline/chip shows. Preview regeneration is
+debounced on a background thread; zoom/pan stay put and bitmaps
+crossfade (~120ms). On failure the original bitmap + outlines remain
+with a warning — never a garbled overlay.
+
+## UI (iOS style)
+
+Original iOS/Liquid-Glass-inspired design (no Apple assets): translucent
+frosted floating tab bar and tool pill (simulated glass, no real-time
+blur), slim top bar so the page gets maximum space, segmented
+Edit/Add control, iOS sheet with grabber, inset grouped cards with
+hairlines and chevrons (Fonts detection report, Edits, Help), large
+titles, system-blue accent, pill buttons, circular color swatches with
+ring, iOS switch/stepper, light + dark following system appearance.
+Motion: spring sheet/tab/selection animations, press scale 0.96,
+rubber-band pan, page swipe with velocity at fit zoom, fling inertia,
+animated double-tap zoom, light haptics. Smoothness: bitmap cache
+(current ±1, background render), gesture transforms only during
+pinch/pan, no allocations in onDraw, native work off the UI thread.
 
 ## Features
 
 - Open PDF (SAF or VIEW intent), fit-width preview, pinch zoom/pan,
-  double-tap zoom reset, page navigation
+  double-tap zoom, page navigation + swipe
 - Edit mode highlights text blocks; tap a line to edit with detected
-  font name/size/bold/italic, live tier badge, size +/-, auto/preset color,
-  fit-original-width toggle, delete text
-- Add text anywhere; Edits tab (old → new, tier, remove single, undo);
-  Fonts tab (every font in the document, embedded/subset); Help tab
+  language, exact font, coverage, live tier badge, size stepper,
+  auto/preset color, fit-width switch, delete text
+- Add text anywhere (matched font chosen by the text's script);
+  Edits tab (old → new, tier, remove single, undo); Fonts tab =
+  detection report (document languages summary, per-font cards, tap
+  for raw BaseFont + metrics); Help tab
 - Save As new PDF, Share edited PDF
-- In-app sample PDF (generated by the Rust core) for instant testing,
-  including an embedded-font line that demonstrates Exact → Matched fallback
+- In-app sample PDF with multilingual detection lines (Bangla, Hindi,
+  Arabic, Tamil when device fonts exist) + embedded-font Exact →
+  Matched fallback line
 
 ## Honest limits
 
@@ -90,8 +146,11 @@ native work.
   editors); Fit-width scales it into the original width via Tz.
 - A Form XObject shared by several pages: editing its text changes every
   instance of that form.
-- Bangla conjunct shaping is not perfect (no complex text layout);
-  check the saved file.
+- Bangla/Indic/Arabic conjunct shaping is not perfect (no complex text
+  layout); check the saved file.
+- Language detection on very short text is a guess (confidence shown);
+  fingerprint font matches are likely matches, not exact names.
+- Scanned PDFs get no detection at all without OCR.
 - Matched-tier edits embed the full system font file, so the output PDF
   grows. Rotated pages and text inside some Form XObjects are best-effort.
 
@@ -104,4 +163,6 @@ the Rust static lib into `libfontpdf.so` (arm64-v8a + armeabi-v7a) and
 publishes the APK as a GitHub Release asset.
 
 - Package: `com.nayem.pdfeditor`, minSdk 26, targetSdk 34
-- v1.0.0 was Java + PdfBox-Android; v2.0.0 removes PdfBox entirely.
+- v1.0.0 was Java + PdfBox-Android; v2.0.0 removes PdfBox entirely;
+  v2.1.0 adds all-language exact font detection, WYSIWYG preview and
+  the iOS-style UI.
