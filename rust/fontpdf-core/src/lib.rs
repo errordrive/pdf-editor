@@ -251,8 +251,7 @@ mod tests {
             // Red background rect + white text on top of it.
             let content = "1 0 0 rg 40 700 400 40 re f\n\
                            BT /F1 16 Tf 1 1 1 rg 1 0 0 1 56 714 Tm (Secret Title Here) Tj ET\n";
-            let mut stream = Stream::new(Dictionary::new(), content.as_bytes().to_vec());
-            let _ = stream.compress();
+            let stream = Stream::new(Dictionary::new(), content.as_bytes().to_vec());
             let content_id = doc.add_object(Object::Stream(stream));
             let mut page = Dictionary::new();
             page.set("Type", Object::Name(b"Page".to_vec()));
