@@ -287,11 +287,21 @@ mod tests {
                         .map(|c| c.operations.iter().map(|o| o.operator.clone()).collect::<Vec<_>>())
                         .unwrap_or_else(|e| vec![format!("decode-err:{}", e)])
                 }).collect();
-                panic!("title block missing; pages={} fonts={:?} streams={} ops={:?} raw={:?}",
+                let page_obj = format!("{:?}", doc.objects.get(&page_id));
+                let all_objs: Vec<String> = doc.objects.iter().map(|(id, o)| {
+                    let kind = match o {
+                        lopdf::Object::Stream(st) => format!("stream len={} dict={:?}", st.content.len(), st.dict),
+                        lopdf::Object::Dictionary(_) => "dict".into(),
+                        other => format!("{:?}", std::mem::discriminant(other)),
+                    };
+                    format!("{:?}:{}", id, kind)
+                }).collect();
+                panic!("title block missing; pages={} fonts={:?} streams={} ops={:?} raw={:?} page={} objs={:?}",
                     out.pages.len(),
                     out.fonts.iter().map(|f| f.name.clone()).collect::<Vec<_>>(),
                     streams.len(), ops,
-                    streams.first().map(|(_, d)| String::from_utf8_lossy(d).into_owned()))
+                    streams.first().map(|(_, d)| String::from_utf8_lossy(d).into_owned()),
+                    page_obj, all_objs)
             })
             .clone();
         assert!(!block.locations.is_empty(), "block must carry operator locations");
