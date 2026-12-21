@@ -279,10 +279,21 @@ mod tests {
         let out = extract::extract_document(&path);
         assert!(out.ok, "extract failed: {:?}", out.error);
         let block = find_block(&out, "Secret Title")
-            .unwrap_or_else(|| panic!("title block missing; pages={} blocks={:?}",
-                out.pages.len(),
-                out.pages.iter().flat_map(|p| p.blocks.iter().map(|b| b.text.clone()))
-                    .collect::<Vec<_>>()))
+            .unwrap_or_else(|| {
+                let doc = lopdf::Document::load(&path).expect("reload bg");
+                let page_id = *doc.get_pages().values().next().unwrap();
+                let streams = extract::page_content_streams(&doc, page_id);
+                let ops: Vec<String> = streams.iter().flat_map(|(_, d)| {
+                    lopdf::content::Content::decode(d)
+                        .map(|c| c.operations.iter().map(|o| o.operator.clone()).collect::<Vec<_>>())
+                        .unwrap_or_else(|e| vec![format!("decode-err:{}", e)])
+                }).collect();
+                panic!("title block missing; pages={} fonts={:?} streams={} ops={:?} raw={:?}",
+                    out.pages.len(),
+                    out.fonts.iter().map(|f| f.name.clone()).collect::<Vec<_>>(),
+                    streams.len(), ops,
+                    streams.first().map(|(_, d)| String::from_utf8_lossy(d).into_owned()))
+            })
             .clone();
         assert!(!block.locations.is_empty(), "block must carry operator locations");
         let edit = EditIn {
