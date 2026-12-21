@@ -191,7 +191,8 @@ pub fn apply_edits(in_path: &str, out_path: &str, edits: &[EditIn]) -> ApplyOut 
                 &mut standard_cache, &mut name_counter,
             ) {
                 Some(v) => v,
-                None => return ApplyOut::err("Could not resolve any font for added text"),
+                None => return ApplyOut::err(format!(
+                    "Ei text-er script ({}) er jonno phone-e usable system font pawa jayni —                      garble na kore edit-ta refuse kora holo.", edit_script(e))),
             };
             tiers[i] = tier;
             let (r, g, b) = color_ops(e.text_color);
@@ -304,7 +305,8 @@ pub fn apply_edits(in_path: &str, out_path: &str, edits: &[EditIn]) -> ApplyOut 
                     }
                     resolved = Some((encoded, natural, tier));
                 }
-                None => return ApplyOut::err("Could not resolve any font for an edit"),
+                None => return ApplyOut::err(format!(
+                        "Ei text-er script ({}) er jonno phone-e usable system font pawa jayni —                          garble na kore edit-ta refuse kora holo.", edit_script(e))),
             }
         }
 
@@ -421,6 +423,37 @@ pub fn apply_edits(in_path: &str, out_path: &str, edits: &[EditIn]) -> ApplyOut 
     }
 }
 
+/// Script that decides the matched font: first non-Latin script with a
+/// real share of the new text, else the primary script / Java hint.
+fn edit_script(e: &EditIn) -> String {
+    let profile = crate::detect::script_profile(&e.new_text);
+    for share in &profile {
+        if share.script != "Latin" && share.percent >= 15.0 {
+            return share.script.to_string();
+        }
+    }
+    if let Some(first) = profile.first() {
+        return first.script.to_string();
+    }
+    if !e.script.is_empty() {
+        return e.script.clone();
+    }
+    "Latin".to_string()
+}
+
+fn matched_candidates(e: &EditIn, script: &str) -> Vec<std::path::PathBuf> {
+    let serif = e.kind == KIND_SERIF;
+    let mut out = fontembed::find_system_fonts_for_script(script, e.bold, e.italic, serif);
+    // Legacy kind-based candidates as extra fallback (Latin/Bangla paths).
+    let kind = if script == "Bengali" { KIND_BANGLA } else { e.kind };
+    if let Some(p) = fontembed::find_system_font(kind, e.bold, e.italic) {
+        if !out.contains(&p) {
+            out.push(p);
+        }
+    }
+    out
+}
+
 fn natural_width(
     e: &EditIn,
     _encoded: &[u8],
@@ -428,8 +461,8 @@ fn natural_width(
     embed_cache: &HashMap<String, fontembed::EmbeddedFont>,
 ) -> f32 {
     if tier == 2 {
-        let kind = if has_bangla(&e.new_text) { KIND_BANGLA } else { e.kind };
-        if let Some(path) = fontembed::find_system_font(kind, e.bold, e.italic) {
+        let script = edit_script(e);
+        for path in matched_candidates(e, &script) {
             let key = format!("{}|{}", path.display(), e.new_text);
             if let Some(embedded) = embed_cache.get(&key) {
                 return embedded.text_width_pts(&e.new_text, e.font_size);
@@ -440,7 +473,10 @@ fn natural_width(
     e.new_text.chars().map(|c| approx_width(base, c)).sum::<f32>() / 1000.0 * e.font_size
 }
 
-/// Tier 2 (matched system TTF embed) then tier 3 (standard-14).
+/// Tier 2 (matched system font for the text's script, embedded) then
+/// tier 3 (standard-14, Latin only). For non-Latin text with no usable
+/// system font this returns None so the caller refuses with a clear
+/// message instead of garbling the text with '?' substitutions.
 /// Returns (resource name on the page, encoded bytes, tier).
 fn resolve_new_font(
     doc: &mut Document,
@@ -452,8 +488,8 @@ fn resolve_new_font(
     standard_cache: &mut HashMap<String, ObjectId>,
     name_counter: &mut usize,
 ) -> Option<(String, Vec<u8>, i32)> {
-    let kind = if has_bangla(&e.new_text) { KIND_BANGLA } else { e.kind };
-    if let Some(path) = fontembed::find_system_font(kind, e.bold, e.italic) {
+    let script = edit_script(e);
+    for path in matched_candidates(e, &script) {
         let key = format!("{}|{}", path.display(), e.new_text);
         if !embed_cache.contains_key(&key) {
             let chars: Vec<char> = e.new_text.chars().collect();
@@ -473,6 +509,9 @@ fn resolve_new_font(
                 }
             }
         }
+    }
+    if script != "Latin" {
+        return None; // refuse rather than garble non-Latin text
     }
     let base = standard_font_name(e.kind, e.bold, e.italic);
     let font_id = match standard_cache.get(base) {
