@@ -5,13 +5,25 @@ plugins {
 android {
     namespace = "com.nayem.pdfeditor"
     compileSdk = 34
+    ndkVersion = "26.3.11579264"
 
     defaultConfig {
         applicationId = "com.nayem.pdfeditor"
         minSdk = 26
         targetSdk = 34
-        versionCode = 1
-        versionName = "1.0.0"
+        versionCode = 2
+        versionName = "2.0.0"
+
+        // Native stack: Rust core (static lib, built by CI with cargo)
+        // linked into the C++ JNI/color library via CMake.
+        ndk {
+            abiFilters += listOf("arm64-v8a", "armeabi-v7a")
+        }
+        externalNativeBuild {
+            cmake {
+                cppFlags += listOf("-std=c++17")
+            }
+        }
     }
 
     buildTypes {
@@ -29,21 +41,21 @@ android {
     }
     buildFeatures { viewBinding = false }
 
-    // PdfBox-Android ships duplicate META-INF notices; keep the build clean.
+    externalNativeBuild {
+        cmake {
+            path = file("src/main/cpp/CMakeLists.txt")
+            version = "3.22.1"
+        }
+    }
+
     packaging {
-        resources {
-            excludes += setOf(
-                "META-INF/DEPENDENCIES",
-                "META-INF/LICENSE",
-                "META-INF/LICENSE.txt",
-                "META-INF/NOTICE",
-                "META-INF/NOTICE.txt"
-            )
+        jniLibs {
+            useLegacyPackaging = false
         }
     }
 }
 
+// No external Java dependencies: Java is only the shell.
+// PDF engine = Rust (rust/fontpdf-core), JNI + color analysis = C++.
 dependencies {
-    // Only external dependency: PdfBox-Android (Apache PDFBox 2.0.27 port).
-    implementation("com.tom-roush:pdfbox-android:2.0.27.0")
 }
