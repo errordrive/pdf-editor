@@ -257,7 +257,7 @@ fn interpret(
             "q" => stack.push(gs.clone()),
             "Q" => {
                 if let Some(prev) = stack.pop() {
-                    gs = prev;
+                    *gs = prev;
                 }
             }
             "cm" => {
