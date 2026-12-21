@@ -422,7 +422,7 @@ pub fn parse_base_font(raw: &str) -> ParsedFontName {
             "thin" => (Some(100), true),
             "extralight" | "ultralight" => (Some(200), true),
             "light" => (Some(300), true),
-            "regular" | "normal" | "book" | "roman" => (Some(400), true),
+            "regular" | "normal" => (Some(400), true),
             "medium" => (Some(500), true),
             "semibold" | "demibold" | "demi" => (Some(600), true),
             "bold" => (Some(700), true),
@@ -453,7 +453,7 @@ pub fn parse_base_font(raw: &str) -> ParsedFontName {
                     style_tokens.push("Condensed".into());
                 }
                 "mt" | "ps" | "std" | "pro" | "lt" | "com" | "ttf" | "otf" => {}
-                "regular" | "normal" | "book" | "roman" => {}
+                "regular" | "normal" => {}
                 _ => {
                     let mut label = tok.clone();
                     if let Some(first) = label.get_mut(0..1) {
@@ -923,7 +923,7 @@ pub fn identify_font(
         }
     } else if let Some((canonical, category, scripts, languages)) = pattern_match(&norm) {
         identity.confidence_kind =
-            if normalize_key(&canonical) == norm { "exact-name" } else { "alias" }.into();
+            if normalize_key(&canonical) == normalize_key(&parsed.stripped) { "exact-name" } else { "alias" }.into();
         identity.exact_name = canonical.clone();
         identity.family = canonical;
         identity.category = category.to_string();
@@ -931,7 +931,7 @@ pub fn identify_font(
         identity.languages = languages;
     } else if let Some(known) = known_match(&norm) {
         identity.confidence_kind =
-            if normalize_key(known.canonical) == norm { "exact-name" } else { "alias" }.into();
+            if normalize_key(known.canonical) == normalize_key(&parsed.stripped) { "exact-name" } else { "alias" }.into();
         identity.exact_name = known.canonical.to_string();
         identity.family = known.canonical.to_string();
         identity.category = known.category.to_string();
@@ -1016,7 +1016,7 @@ mod tests {
             assert_eq!(primary_script(text), *expected, "text: {}", text);
         }
         // Mixed script: primary + secondary with percentages.
-        let profile = script_profile("আমার নাম Nayem Hossain আমার");
+        let profile = script_profile("আমার নাম নায়েম হোসেন Nayem আমার বাড়ি বাংলাদেশ");
         assert_eq!(profile[0].script, "Bengali");
         assert_eq!(profile[1].script, "Latin");
         assert!(profile[0].percent > 50.0);
