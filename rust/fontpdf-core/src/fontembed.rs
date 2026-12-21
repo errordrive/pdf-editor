@@ -215,3 +215,174 @@ impl EmbeddedFont {
         total / 1000.0 * size
     }
 }
+
+// ---------------------------------------------------------------------
+// v2.1: per-script matched font selection by scanning system fonts
+// ---------------------------------------------------------------------
+
+/// Filename patterns (lowercase substrings) preferred for each script,
+/// most specific first.
+pub fn script_font_patterns(script: &str) -> Vec<&'static str> {
+    match script {
+        "Bengali" => vec!["notosansbengali", "notoserifbengali", "hindsiliguri", "bengali"],
+        "Devanagari" => vec!["notosansdevanagari", "notoserifdevanagari", "devanagari", "mangal"],
+        "Arabic" => vec!["notonaskharabic", "notonastaliq", "notosansarabic", "arabic", "amiri"],
+        "Tamil" => vec!["notosanstamil", "notoseriftamil", "hindmadurai", "tamil"],
+        "Telugu" => vec!["notosanstelugu", "notoseriftelugu", "hindguntur", "telugu"],
+        "Kannada" => vec!["notosanskannada", "notoserifkannada", "hindmysuru", "kannada"],
+        "Malayalam" => vec!["notosansmalayalam", "notoserifmalayalam", "malayalam"],
+        "Gujarati" => vec!["notosansgujarati", "notoserifgujarati", "hindvadodara", "gujarati"],
+        "Gurmukhi" => vec!["notosansgurmukhi", "notoserifgurmukhi", "hindjalandhar", "gurmukhi"],
+        "Odia" => vec!["notosansoriya", "notoseriforiya", "notosansodia", "oriya", "odia"],
+        "Sinhala" => vec!["notosanssinhala", "notoserifsinhala", "sinhala"],
+        "Thai" => vec!["notosansthai", "notoserifthai", "thai"],
+        "Lao" => vec!["notosanslao", "notoseriflao", "lao"],
+        "Khmer" => vec!["notosanskhmer", "notoserifkhmer", "khmer"],
+        "Myanmar" => vec!["notosansmyanmar", "notoserifmyanmar", "myanmar"],
+        "Hebrew" => vec!["notosanshebrew", "notoserifhebrew", "hebrew"],
+        "Armenian" => vec!["notosansarmenian", "notoserifarmenian", "armenian"],
+        "Georgian" => vec!["notosansgeorgian", "notoserifgeorgian", "georgian"],
+        "Ethiopic" => vec!["notosansethiopic", "notoserifethiopic", "ethiopic"],
+        "Tibetan" => vec!["notoseriftibetan", "notosanstibetan", "tibetan"],
+        "Mongolian" => vec!["notosansmongolian", "mongolian"],
+        "Syriac" => vec!["notosanssyriac", "syriac"],
+        "Thaana" => vec!["notosansthaana", "thaana"],
+        "Han" | "Hiragana" | "Katakana" => vec!["notosanscjk", "notoserifcjk", "cjk", "droidsansfallback"],
+        "Hangul" => vec!["notosanscjk", "notosanskr", "cjk", "droidsansfallback"],
+        "Greek" | "Cyrillic" => vec!["roboto", "notosans", "droidsans", "dejavu"],
+        _ => vec!["roboto", "notosans", "droidsans", "dejavu"],
+    }
+}
+
+fn style_score(filename_lower: &str, bold: bool, italic: bool, serif: bool) -> i32 {
+    let mut score = 0;
+    let is_bold = filename_lower.contains("bold");
+    let is_italic = filename_lower.contains("italic") || filename_lower.contains("oblique");
+    let is_serif = filename_lower.contains("serif");
+    if bold == is_bold { score += 4; }
+    if italic == is_italic { score += 2; }
+    if serif == is_serif { score += 8; }
+    if filename_lower.contains("regular") { score += 1; }
+    if filename_lower.contains("ui") && !filename_lower.contains("regular") { score -= 1; }
+    score
+}
+
+/// Pure selection over a filename list (unit-testable): returns matching
+/// filenames, best first.
+pub fn pick_fonts_from_list(
+    script: &str,
+    filenames: &[String],
+    bold: bool,
+    italic: bool,
+    serif: bool,
+) -> Vec<String> {
+    let patterns = script_font_patterns(script);
+    let mut scored: Vec<(i32, String)> = Vec::new();
+    for name in filenames {
+        let lower = name.to_lowercase().replace(['-', '_', ' '], "");
+        if !(lower.ends_with(".ttf") || lower.ends_with(".otf")) {
+            continue;
+        }
+        for (idx, pat) in patterns.iter().enumerate() {
+            if lower.contains(pat) {
+                let rank = (patterns.len() - idx) as i32 * 4
+                    + style_score(&lower, bold, italic, serif);
+                scored.push((rank, name.clone()));
+                break;
+            }
+        }
+    }
+    scored.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+    scored.into_iter().map(|(_, n)| n).collect()
+}
+
+/// Scan system font directories and return candidate paths for a script,
+/// best first. Android: /system/fonts (flat). Host CI: DejaVu dirs.
+pub fn find_system_fonts_for_script(
+    script: &str,
+    bold: bool,
+    italic: bool,
+    serif: bool,
+) -> Vec<PathBuf> {
+    let dirs = [
+        "/system/fonts",
+        "/usr/share/fonts/truetype/dejavu",
+        "/usr/share/fonts",
+    ];
+    let mut found: Vec<PathBuf> = Vec::new();
+    for dir in dirs {
+        let entries = match std::fs::read_dir(dir) {
+            Ok(e) => e,
+            Err(_) => continue,
+        };
+        let mut names: Vec<String> = Vec::new();
+        for entry in entries.flatten() {
+            if let Some(name) = entry.file_name().to_str() {
+                names.push(name.to_string());
+            }
+        }
+        for name in pick_fonts_from_list(script, &names, bold, italic, serif) {
+            let path = PathBuf::from(dir).join(&name);
+            if path.exists() && !found.contains(&path) {
+                found.push(path);
+            }
+        }
+        if !found.is_empty() && dir == "/system/fonts" {
+            break;
+        }
+    }
+    found
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fake_list() -> Vec<String> {
+        [
+            "Roboto-Regular.ttf", "Roboto-Bold.ttf", "NotoSansBengali-Regular.ttf",
+            "NotoSansBengali-Bold.ttf", "NotoSerifBengali-Regular.ttf",
+            "NotoSansDevanagari-Regular.ttf", "NotoSansDevanagari-Bold.ttf",
+            "NotoNaskhArabic-Regular.ttf", "NotoNastaliqUrdu-Regular.ttf",
+            "NotoSansTamil-Regular.ttf", "NotoSansTelugu-Regular.ttf",
+            "NotoSansKannada-Regular.ttf", "NotoSansMalayalam-Regular.ttf",
+            "NotoSansGujarati-Regular.ttf", "NotoSansGurmukhi-Regular.ttf",
+            "NotoSansOriya-Regular.ttf", "NotoSansSinhala-Regular.ttf",
+            "NotoSansThai-Regular.ttf", "NotoSansMyanmar-Regular.ttf",
+            "NotoSansKhmer-Regular.ttf", "NotoSansHebrew-Regular.ttf",
+            "NotoSerif-Regular.ttf", "DroidSansMono.ttf",
+            "NotoSansCJK-Regular.ttc", "fonts.xml",
+        ].iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn matched_font_selection_per_script() {
+        let files = fake_list();
+        let first = |script: &str, bold: bool| {
+            pick_fonts_from_list(script, &files, bold, false, false)
+                .first().cloned().unwrap_or_default()
+        };
+        assert_eq!(first("Bengali", false), "NotoSansBengali-Regular.ttf");
+        assert_eq!(first("Bengali", true), "NotoSansBengali-Bold.ttf");
+        assert_eq!(first("Devanagari", false), "NotoSansDevanagari-Regular.ttf");
+        assert_eq!(first("Devanagari", true), "NotoSansDevanagari-Bold.ttf");
+        assert_eq!(first("Arabic", false), "NotoNaskhArabic-Regular.ttf");
+        assert_eq!(first("Tamil", false), "NotoSansTamil-Regular.ttf");
+        assert_eq!(first("Telugu", false), "NotoSansTelugu-Regular.ttf");
+        assert_eq!(first("Kannada", false), "NotoSansKannada-Regular.ttf");
+        assert_eq!(first("Malayalam", false), "NotoSansMalayalam-Regular.ttf");
+        assert_eq!(first("Gujarati", false), "NotoSansGujarati-Regular.ttf");
+        assert_eq!(first("Gurmukhi", false), "NotoSansGurmukhi-Regular.ttf");
+        assert_eq!(first("Odia", false), "NotoSansOriya-Regular.ttf");
+        assert_eq!(first("Sinhala", false), "NotoSansSinhala-Regular.ttf");
+        assert_eq!(first("Thai", false), "NotoSansThai-Regular.ttf");
+        assert_eq!(first("Myanmar", false), "NotoSansMyanmar-Regular.ttf");
+        assert_eq!(first("Khmer", false), "NotoSansKhmer-Regular.ttf");
+        assert_eq!(first("Hebrew", false), "NotoSansHebrew-Regular.ttf");
+        assert_eq!(first("Latin", false), "Roboto-Regular.ttf");
+        // Serif preference for Bengali picks the serif family.
+        let serif = pick_fonts_from_list("Bengali", &files, false, false, true);
+        assert_eq!(serif.first().map(|s| s.as_str()),
+                   Some("NotoSerifBengali-Regular.ttf"));
+    }
+}
